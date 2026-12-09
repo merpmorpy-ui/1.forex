@@ -1,0 +1,52 @@
+import logging
+import os
+import time
+
+from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
+
+from app.analysis_runner import run_analysis_cycle
+from app.database import get_engine
+
+logging.basicConfig(
+    level=os.getenv("LOG_LEVEL", "INFO").upper(),
+    format="%(asctime)s %(levelname)s %(message)s",
+)
+logger = logging.getLogger("forex_ai.scheduler")
+LOCK_NAME = "forex_ai_completed_candle_analysis"
+
+
+def main() -> None:
+    interval = max(15, int(os.getenv("ANALYSIS_INTERVAL_SECONDS", "60")))
+    engine = get_engine()
+    logger.info("Starting PostgreSQL-backed analysis scheduler (interval=%ss)", interval)
+
+    with engine.connect() as connection:
+        locked = connection.execute(
+            text("SELECT pg_try_advisory_lock(hashtext(:lock_name))"), {"lock_name": LOCK_NAME}
+        ).scalar_one()
+        if not locked:
+            logger.error("Another scheduler instance already holds the database lock.")
+            raise SystemExit(2)
+        connection.commit()  # End SQLAlchemy's implicit transaction; the advisory lock is session-scoped.
+        try:
+            while True:
+                try:
+                    result = run_analysis_cycle(connection)
+                    connection.commit()
+                    logger.info("Analysis cycle: %s", result)
+                except SQLAlchemyError:
+                    connection.rollback()
+                    logger.exception("Database error during analysis cycle")
+                except Exception:
+                    connection.rollback()
+                    logger.exception("Unexpected error during analysis cycle")
+                time.sleep(interval)
+        finally:
+            connection.execute(
+                text("SELECT pg_advisory_unlock(hashtext(:lock_name))"), {"lock_name": LOCK_NAME}
+            )
+
+
+if __name__ == "__main__":
+    main()

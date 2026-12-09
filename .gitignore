@@ -1,0 +1,13 @@
+# Local settings and credentials
+.env
+backend/.env
+
+# Python
+backend/.venv/
+backend/logs/
+__pycache__/
+*.py[cod]
+
+# Frontend
+frontend/node_modules/
+frontend/dist/

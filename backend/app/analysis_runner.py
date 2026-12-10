@@ -35,6 +35,63 @@ def _get_setting(connection: Connection, name: str) -> dict[str, Any] | None:
     return value if isinstance(value, dict) else json.loads(value)
 
 
+def _run_paper_ai(connection: Connection, pair_id: int, symbol: str, timeframe: str,
+                  candle_time: datetime, series: list[dict[str, float | int]],
+                  indicators: dict[str, Any]) -> int:
+    if timeframe != "H1" or len(series) < 35:
+        return 0
+    rsi = indicators.get("rsi14")
+    close = float(series[-1]["close"])
+    if rsi is None:
+        return 0
+    accounts = connection.execute(text("""SELECT account.account_id FROM paper_accounts AS account
+        JOIN paper_ai_settings AS setting ON setting.user_id = account.user_id
+        WHERE setting.enabled = TRUE ORDER BY account.account_id""")).scalars().all()
+    open_positions = connection.execute(text("""SELECT position_id, account_id, side, quantity, entry_price
+        FROM simulated_positions WHERE symbol = :symbol AND closed_at IS NULL"""), {"symbol": symbol}).mappings().all()
+    position_by_account = {int(row["account_id"]): row for row in open_positions}
+    pooled = connection.execute(text("""SELECT COUNT(*) AS observations,
+        COALESCE(AVG(CASE WHEN outcome_pnl > 0 THEN 1.0 ELSE 0.0 END), 0) AS win_rate,
+        COALESCE(SUM(outcome_pnl), 0) AS net_pnl
+        FROM shared_ai_trade_events WHERE pair_id = :pair_id AND timeframe = :timeframe
+          AND outcome_pnl IS NOT NULL"""), {"pair_id": pair_id, "timeframe": timeframe}).mappings().one()
+    # Pool outcomes are exposed in every decision record; strategy thresholds remain fixed until
+    # a separately validated promotion process is implemented.
+    version = "rsi14-fixed-v1"
+    actions = 0
+    for account_id in accounts:
+        position = position_by_account.get(int(account_id))
+        action = "hold"
+        event_features = {"rsi14": float(rsi), "close": close,
+                          "shared_observations": int(pooled["observations"]),
+                          "shared_win_rate": float(pooled["win_rate"]),
+                          "shared_net_pnl": float(pooled["net_pnl"]), "strategy_version": version}
+        if position:
+            should_close = (position["side"] == "long" and float(rsi) >= 55) or (position["side"] == "short" and float(rsi) <= 45)
+            if should_close:
+                result = connection.execute(text("""UPDATE simulated_positions SET exit_price = :price, closed_at = :closed_at
+                    WHERE position_id = :position_id AND closed_at IS NULL
+                    RETURNING (CASE WHEN side = 'long' THEN :price - entry_price ELSE entry_price - :price END) * quantity AS pnl"""),
+                    {"price": close, "closed_at": candle_time, "position_id": position["position_id"]}).mappings().one()
+                connection.execute(text("UPDATE shared_ai_trade_events SET outcome_pnl = :pnl WHERE account_id = :account_id AND pair_id = :pair_id AND action IN ('open_long', 'open_short') AND outcome_pnl IS NULL AND candle_time < :candle_time"""), {"pnl": result["pnl"], "account_id": account_id, "pair_id": pair_id, "candle_time": candle_time})
+                action = "close_long" if position["side"] == "long" else "close_short"
+        elif float(rsi) <= 30 or float(rsi) >= 70:
+            side = "long" if float(rsi) <= 30 else "short"
+            action = "open_long" if side == "long" else "open_short"
+            connection.execute(text("""INSERT INTO simulated_positions (account_id, symbol, side, quantity, entry_price, opened_at)
+                VALUES (:account_id, :symbol, :side, 1000, :price, :opened_at)"""),
+                {"account_id": account_id, "symbol": symbol, "side": side, "price": close, "opened_at": candle_time})
+        connection.execute(text("""INSERT INTO shared_ai_trade_events
+            (account_id, pair_id, timeframe, candle_time, action, strategy_version, features)
+            VALUES (:account_id, :pair_id, :timeframe, :candle_time, :action, :version, CAST(:features AS jsonb))
+            ON CONFLICT (account_id, pair_id, timeframe, candle_time, action) DO NOTHING"""),
+            {"account_id": account_id, "pair_id": pair_id, "timeframe": timeframe,
+             "candle_time": candle_time, "action": action, "version": version,
+             "features": json.dumps(event_features)})
+        actions += int(action != "hold")
+    return actions
+
+
 def run_analysis_cycle(connection: Connection | None = None) -> dict[str, int | str]:
     """Evaluate enabled threshold instructions once for each new completed candle."""
     own_connection = connection is None
@@ -44,6 +101,7 @@ def run_analysis_cycle(connection: Connection | None = None) -> dict[str, int | 
     skipped = 0
     patterns_saved = 0
     regimes_saved = 0
+    ai_actions = 0
     try:
         with active_connection.begin():
             instructions = active_connection.execute(
@@ -83,6 +141,7 @@ def run_analysis_cycle(connection: Connection | None = None) -> dict[str, int | 
                         for row in reversed(candles)
                     ]
                     values = calculate_indicators(series)["latest"]
+                    ai_actions += _run_paper_ai(active_connection, int(pair["pair_id"]), str(pair["symbol"]), timeframe, latest["candle_time"], series, values)
                     regime = classify_market_regime(series)
                     active_connection.execute(
                         text("""INSERT INTO market_regimes
@@ -167,7 +226,7 @@ def run_analysis_cycle(connection: Connection | None = None) -> dict[str, int | 
             }
             _write_setting(active_connection, "analysis.scheduler_status", summary)
         return {"status": "ok", "evaluated": evaluated, "matched": matched, "skipped": skipped,
-                "patterns_saved": patterns_saved, "regimes_saved": regimes_saved}
+                "patterns_saved": patterns_saved, "regimes_saved": regimes_saved, "ai_actions": ai_actions}
     finally:
         if own_connection:
             active_connection.close()

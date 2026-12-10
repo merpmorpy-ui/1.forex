@@ -4,63 +4,15 @@ Starter implementation for the FOREX-AI market analysis and trading simulation p
 
 ## Start locally
 
-You need Python 3.11+ and Node.js LTS installed.
+For a clean Windows setup, PostgreSQL initialization, first admin account, and start commands, follow [the local setup guide](docs/LOCAL_SETUP_WINDOWS.md).
 
-1. In a terminal, install and start the API:
-
-   ```powershell
-   cd backend
-   py -m venv .venv
-   .\.venv\Scripts\Activate.ps1
-   pip install -r requirements.txt
-   uvicorn app.main:app --reload
-   ```
-
-2. In a second terminal, install and start the dashboard:
-
-   ```powershell
-   cd frontend
-   npm install
-   npm run dev
-   ```
-
-3. Open the local URL printed by Vite (usually http://localhost:5173). The API health check is at http://127.0.0.1:8000/api/health.
+The short version: start PostgreSQL, then run the API from `backend` and the dashboard from `frontend` in separate PowerShell windows. Start the scheduler in a third window when recurring analysis is needed. The dashboard usually opens at http://127.0.0.1:5173; the API health check is http://127.0.0.1:8000/api/health.
 
 The current version includes a PostgreSQL-backed dashboard, login with admin, researcher, and viewer roles, market candle import and charts, core indicators, rule storage, and a recurring analysis scheduler with a results feed. Demo candle prices are illustrative. It does not place trades or provide financial advice. OANDA credentials and distributed background processing remain optional setup for later.
 
 ## PostgreSQL foundation
 
-PostgreSQL 19 is installed locally at `C:\Program Files\PostgreSQL\19`. Its server is available at `127.0.0.1:5432`. In a PowerShell window, open SQL Shell with:
-
-```powershell
-& "C:\Program Files\PostgreSQL\19\bin\psql.exe" -h 127.0.0.1 -U postgres -d postgres
-```
-
-At the password prompt, type the password you chose during PostgreSQL setup and press Enter. The terminal intentionally shows no characters while you type. At the `postgres=#` prompt, create a separate account for the app and a database it owns:
-
-```sql
-CREATE ROLE forex_app LOGIN;
-\password forex_app
-CREATE DATABASE forex_ai OWNER forex_app;
-\q
-```
-
-The `\password` command prompts for the new app password without displaying it. Apply the schema as that app account:
-
-```powershell
-& "C:\Program Files\PostgreSQL\19\bin\psql.exe" -h 127.0.0.1 -U forex_app -d forex_ai -f "backend\app\db\schema.sql"
-```
-
-Then create a private backend settings file and enter the app password there:
-
-```powershell
-Copy-Item backend\.env.example backend\.env
-notepad backend\.env
-```
-
-The backend reads these settings to build its PostgreSQL connection. Password characters are safely escaped by SQLAlchemy's URL builder, and `backend/.env` is ignored by Git. The PostgreSQL URL format is `postgresql+psycopg://...`; Psycopg's Windows-friendly binary package is included in the backend requirements. See the [SQLAlchemy PostgreSQL guide](https://docs.sqlalchemy.org/en/20/dialects/postgresql.html) and [Psycopg installation guide](https://www.psycopg.org/psycopg3/docs/basic/install.html).
-
-Install the backend requirements, start FastAPI, then check `http://127.0.0.1:8000/api/health/database`. The authenticated market-pairs endpoint at `http://127.0.0.1:8000/api/market/pairs?timeframe=H1` returns the latest close, change, and recent series for enabled pairs from PostgreSQL. The dashboard requests this endpoint using the signed-in session. If no H1 candles have been imported, it shows the pair with a clear “waiting for candles” state. Candles are uniquely keyed by pair, source, timeframe, and timestamp; analysis queries should use only rows where `is_final = TRUE`.
+The app uses PostgreSQL for accounts, market candles, instructions, and analysis results. Follow the [local setup guide](docs/LOCAL_SETUP_WINDOWS.md) to create the local role/database, configure `backend/.env`, and apply the schema. The schema can be reapplied with `python -m app.apply_schema` from the `backend` folder; it preserves existing rows and applies compatible updates. Check `http://127.0.0.1:8000/api/health/database` to confirm the API can connect. Candle rows are uniquely keyed by pair, source, timeframe, and timestamp; analysis uses completed candles only (`is_final = TRUE`).
 
 ## Import market candles
 
@@ -73,18 +25,45 @@ EUR/USD,2026-12-04T10:00:00Z,H1,1.16500,1.16600,1.16400,1.16550,true
 
 The template file contains a few clearly illustrative demo rows so it can be imported immediately; those prices are not live market data. Replace them with real historical candles for research. Timestamps must include a timezone, pair symbols must already exist in `currency_pairs`, and the timeframe must be one of the values in the template/API. Duplicate candles are skipped. The dashboard shows an H1 mini-chart after at least two completed H1 candles are imported for a pair. The import endpoint accepts files up to 5 MB and rejects invalid rows instead of partially importing them.
 
-## OANDA practice data adapter
+## Public live candle data (no account)
 
-The read-only OANDA adapter requests midpoint candles from the fxTrade Practice API and stores OANDA's `complete` flag in `is_final`. It uses a one-request-per-second limit and does not call any order or trading endpoints. OANDA's documentation specifies the practice API host and bearer-token authentication; the candle endpoint uses the account-specific instrument path ([development guide](https://developer.oanda.com/rest-live-v20/development-guide/), [candlestick endpoint](https://developer.oanda.com/rest-live-v20/pricing-ep/)).
+The project includes a read-only connector to BiQuote's public forex candle API. It requires no signup or API key, reads OHLC candles for enabled pairs, and stores completed bars in PostgreSQL. The importer calls only public GET endpoints and never calls demo-trading routes.
 
-If you already have eligible practice API credentials, add `OANDA_PRACTICE_TOKEN` and `OANDA_PRACTICE_ACCOUNT_ID` to your private `backend/.env` file; keep both private. Then, from the `backend` folder, import recent H1 candles:
+From the `backend` folder, fetch recent hourly candles:
 
 ```powershell
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m app.import_biquote --timeframe H1 --count 100
+```
+
+For ongoing one-minute candles, keep this command running in its own terminal:
+
+```powershell
+.\.venv\Scripts\python.exe -m app.import_biquote --timeframe M1 --count 100 --watch --interval-seconds 60
+```
+
+The first pass imports up to 100 recent bars for each enabled pair; later polls fetch the newest two. The dashboard refreshes candle data every minute; choose **M1** in the timeframe picker to view minute bars. If the collector misses a longer period, rerun the one-time import with a larger `--count` to fill the gap.
+
+This feed provides recent candles, not a long-term archive. Its documentation says the rolling history is limited (up to 300 M1 bars and 168 H1 bars) and the FX quotes are indicative broker-feed prices, not exchange-official rates. See the [BiQuote API documentation](https://biquote.io/docs/) for its public read endpoints, source details, and candle formats.
+
+## Optional OANDA candle data
+
+The OANDA adapter can use either the Practice REST API or fxTrade REST API. It fetches midpoint candles through the instrument-candles GET endpoint, stores OANDA's `complete` flag as `is_final`, and makes no order calls. OANDA documents the [practice and fxTrade API hosts](https://developer.oanda.com/rest-live-v20/development-guide/) and the [instrument candle endpoint](https://developer.oanda.com/rest-live-v20/pricing-ep/).
+
+Set `OANDA_ENVIRONMENT=practice` (the default), `OANDA_TOKEN`, and `OANDA_ACCOUNT_ID` in the private `backend/.env`. To use a live fxTrade account, change the environment to `live` and use credentials for that environment. Existing practice-only variables remain supported for practice mode. OANDA personal access tokens are password-like secrets; follow its [authentication instructions](https://developer.oanda.com/rest-live-v20/authentication/) and keep tokens private.
+
+From the `backend` folder, import a historical batch:
+
+```powershell
 .\.venv\Scripts\python.exe -m app.import_oanda --timeframe H1 --count 500
 ```
 
-The adapter only reads candle data. If you don't have practice API access, use **Import CSV** in the dashboard instead.
+For ongoing updates, poll recent candles every minute:
+
+```powershell
+.\.venv\Scripts\python.exe -m app.import_oanda --timeframe M1 --count 500 --watch --interval-seconds 60
+```
+
+Polling uses the last two candles after its initial backfill; run a one-time import again after a long outage to fill gaps. It is candle polling, not a tick stream. Forming candles are stored as non-final and appear in charts/analysis after completion. If OANDA access is unavailable, use **Import CSV**.
 
 The interactive chart uses completed candles already stored in PostgreSQL. Choose a pair and timeframe in the dashboard; drag to pan, scroll to zoom, and use the crosshair to inspect values. It stays empty until candles are imported. Charting is provided by [TradingView Lightweight Charts](https://tradingview.github.io/lightweight-charts/).
 

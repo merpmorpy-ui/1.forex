@@ -72,6 +72,50 @@ class InstructionUpdate(InstructionCreate):
     pass
 
 
+class PaperTradeCreate(BaseModel):
+    symbol: str = Field(pattern=r"^[A-Z]{3}/[A-Z]{3}$")
+    side: Literal["long", "short"]
+    quantity: float = Field(gt=0, le=1_000_000, allow_inf_nan=False)
+
+
+class BacktestRequest(BaseModel):
+    symbol: str = Field(pattern=r"^[A-Z]{3}/[A-Z]{3}$")
+    timeframe: Literal["M1", "M5", "M15", "M30", "H1", "H4", "D1", "W1", "MN1"] = "H1"
+    oversold: float = Field(default=30, ge=1, le=49, allow_inf_nan=False)
+    overbought: float = Field(default=70, ge=51, le=99, allow_inf_nan=False)
+    quantity: float = Field(default=1000, gt=0, le=1_000_000, allow_inf_nan=False)
+    spread_pips: float = Field(default=1.0, ge=0, le=100, allow_inf_nan=False)
+    slippage_pips: float = Field(default=0.2, ge=0, le=100, allow_inf_nan=False)
+    limit: int = Field(default=5000, ge=100, le=20000)
+
+
+def paper_position_payload(row: object) -> dict[str, object]:
+    position = dict(row)
+    entry = float(position["entry_price"])
+    mark = float(position["mark_price"])
+    quantity = float(position["quantity"])
+    direction = 1 if position["side"] == "long" else -1
+    position["unrealized_pnl"] = round((mark - entry) * quantity * direction, 2) if position["closed_at"] is None else 0.0
+    position["realized_pnl"] = round((float(position["exit_price"]) - entry) * quantity * direction, 2) if position["exit_price"] is not None else None
+    return position
+
+
+def calculate_rsi(closes: list[float], period: int = 14) -> list[float | None]:
+    values: list[float | None] = [None] * len(closes)
+    if len(closes) <= period:
+        return values
+    gains = [max(closes[i] - closes[i - 1], 0) for i in range(1, len(closes))]
+    losses = [max(closes[i - 1] - closes[i], 0) for i in range(1, len(closes))]
+    avg_gain = sum(gains[:period]) / period
+    avg_loss = sum(losses[:period]) / period
+    values[period] = 100.0 if avg_loss == 0 and avg_gain > 0 else 50.0 if avg_loss == 0 else 100 - 100 / (1 + avg_gain / avg_loss)
+    for index in range(period + 1, len(closes)):
+        avg_gain = (avg_gain * (period - 1) + gains[index - 1]) / period
+        avg_loss = (avg_loss * (period - 1) + losses[index - 1]) / period
+        values[index] = 100.0 if avg_loss == 0 and avg_gain > 0 else 50.0 if avg_loss == 0 else 100 - 100 / (1 + avg_gain / avg_loss)
+    return values
+
+
 @app.get("/api/health")
 def health() -> dict[str, str]:
     return {"status": "ok", "service": "FOREX-AI API", "version": "0.1.0"}
@@ -297,6 +341,175 @@ def update_instruction(
         raise HTTPException(status_code=404, detail="Instruction not found.")
     connection.commit()
     return dict(row)
+
+
+@app.get("/api/simulation/account")
+def get_paper_account(
+    current_user: Annotated[dict[str, object], Depends(get_current_user)],
+    connection: Annotated[Connection, Depends(get_db)],
+) -> dict[str, object]:
+    user_id = int(current_user["user_id"])
+    connection.execute(text("INSERT INTO paper_accounts (user_id) VALUES (:user_id) ON CONFLICT (user_id) DO NOTHING"), {"user_id": user_id})
+    account = connection.execute(text("SELECT account_id, starting_balance, created_at FROM paper_accounts WHERE user_id = :user_id"), {"user_id": user_id}).mappings().one()
+    rows = connection.execute(text("""SELECT position.position_id, position.symbol, position.side, position.quantity,
+                    position.entry_price, position.exit_price, position.opened_at, position.closed_at,
+                    COALESCE(position.exit_price, latest.close, position.entry_price) AS mark_price
+             FROM simulated_positions AS position
+             LEFT JOIN LATERAL (
+               SELECT candle.close FROM market_data AS candle JOIN currency_pairs AS pair ON pair.pair_id = candle.pair_id
+               WHERE pair.symbol = position.symbol AND candle.timeframe = 'H1' AND candle.is_final = TRUE
+               ORDER BY candle.candle_time DESC LIMIT 1
+             ) AS latest ON TRUE
+             WHERE position.account_id = :account_id ORDER BY position.opened_at DESC LIMIT 200"""), {"account_id": account["account_id"]}).mappings()
+    positions = [paper_position_payload(row) for row in rows]
+    realized = sum(float(item["realized_pnl"] or 0) for item in positions)
+    unrealized = sum(float(item["unrealized_pnl"] or 0) for item in positions if item["closed_at"] is None)
+    return {"account": {**dict(account), "balance": round(float(account["starting_balance"]) + realized, 2), "equity": round(float(account["starting_balance"]) + realized + unrealized, 2), "realized_pnl": round(realized, 2), "unrealized_pnl": round(unrealized, 2)}, "positions": positions}
+
+
+@app.get("/api/simulation/ai")
+def get_paper_ai(current_user: Annotated[dict[str, object], Depends(get_current_user)], connection: Annotated[Connection, Depends(get_db)]) -> dict[str, object]:
+    row = connection.execute(text("SELECT enabled FROM paper_ai_settings WHERE user_id = :user_id"), {"user_id": int(current_user["user_id"])}).scalar_one_or_none()
+    pool = connection.execute(text("""SELECT COUNT(*) AS observations,
+        COALESCE(AVG(CASE WHEN outcome_pnl > 0 THEN 1.0 ELSE 0.0 END), 0) AS win_rate,
+        COALESCE(SUM(outcome_pnl), 0) AS net_pnl FROM shared_ai_trade_events WHERE outcome_pnl IS NOT NULL""")).mappings().one()
+    return {"enabled": bool(row), "shared_learning": {"observations": int(pool["observations"]), "win_rate": round(float(pool["win_rate"]) * 100, 2), "net_pnl": round(float(pool["net_pnl"]), 2), "strategy_version": "rsi14-fixed-v1"}}
+
+
+@app.put("/api/simulation/ai")
+def set_paper_ai(body: dict[str, bool], current_user: Annotated[dict[str, object], Depends(require_data_editor)], connection: Annotated[Connection, Depends(get_db)]) -> dict[str, object]:
+    if "enabled" not in body or not isinstance(body["enabled"], bool):
+        raise HTTPException(status_code=422, detail="enabled must be a boolean.")
+    connection.execute(text("""INSERT INTO paper_ai_settings (user_id, enabled, updated_at) VALUES (:user_id, :enabled, now())
+        ON CONFLICT (user_id) DO UPDATE SET enabled = EXCLUDED.enabled, updated_at = now()"""), {"user_id": int(current_user["user_id"]), "enabled": body["enabled"]})
+    connection.commit()
+    return {"enabled": body["enabled"]}
+
+
+@app.post("/api/simulation/positions", status_code=201)
+def open_paper_position(
+    body: PaperTradeCreate,
+    current_user: Annotated[dict[str, object], Depends(require_data_editor)],
+    connection: Annotated[Connection, Depends(get_db)],
+) -> dict[str, object]:
+    row = connection.execute(text("""SELECT pair.symbol, candle.close FROM currency_pairs AS pair
+        JOIN market_data AS candle ON candle.pair_id = pair.pair_id
+        WHERE pair.symbol = :symbol AND candle.timeframe = 'H1' AND candle.is_final = TRUE
+        ORDER BY candle.candle_time DESC LIMIT 1"""), {"symbol": body.symbol}).mappings().one_or_none()
+    if row is None:
+        raise HTTPException(status_code=422, detail="A completed H1 candle is required to open a paper position.")
+    user_id = int(current_user["user_id"])
+    connection.execute(text("INSERT INTO paper_accounts (user_id) VALUES (:user_id) ON CONFLICT (user_id) DO NOTHING"), {"user_id": user_id})
+    account_id = connection.execute(text("SELECT account_id FROM paper_accounts WHERE user_id = :user_id"), {"user_id": user_id}).scalar_one()
+    position = connection.execute(text("""INSERT INTO simulated_positions (account_id, symbol, side, quantity, entry_price)
+        VALUES (:account_id, :symbol, :side, :quantity, :price)
+        RETURNING position_id, symbol, side, quantity, entry_price, exit_price, opened_at, closed_at"""),
+        {"account_id": account_id, "symbol": body.symbol, "side": body.side, "quantity": body.quantity, "price": row["close"]}).mappings().one()
+    connection.commit()
+    return paper_position_payload({**dict(position), "mark_price": row["close"]})
+
+
+@app.post("/api/simulation/positions/{position_id}/close")
+def close_paper_position(
+    position_id: int,
+    current_user: Annotated[dict[str, object], Depends(require_data_editor)],
+    connection: Annotated[Connection, Depends(get_db)],
+) -> dict[str, object]:
+    result = connection.execute(text("""UPDATE simulated_positions AS position SET exit_price = latest.close, closed_at = now()
+        FROM paper_accounts AS account, LATERAL (
+          SELECT candle.close FROM market_data AS candle JOIN currency_pairs AS pair ON pair.pair_id = candle.pair_id
+          WHERE pair.symbol = position.symbol AND candle.timeframe = 'H1' AND candle.is_final = TRUE ORDER BY candle.candle_time DESC LIMIT 1
+        ) AS latest
+        WHERE position.position_id = :position_id AND position.account_id = account.account_id
+          AND account.user_id = :user_id AND position.closed_at IS NULL
+        RETURNING position.position_id, position.symbol, position.side, position.quantity, position.entry_price,
+                  position.exit_price, position.opened_at, position.closed_at"""),
+        {"position_id": position_id, "user_id": int(current_user["user_id"])}).mappings().one_or_none()
+    if result is None:
+        raise HTTPException(status_code=404, detail="Open paper position not found.")
+    connection.commit()
+    return paper_position_payload({**dict(result), "mark_price": result["exit_price"]})
+
+
+@app.get("/api/simulation/backtests")
+def list_backtests(
+    current_user: Annotated[dict[str, object], Depends(get_current_user)],
+    connection: Annotated[Connection, Depends(get_db)],
+) -> dict[str, object]:
+    rows = connection.execute(text("SELECT backtest_id, symbol, timeframe, strategy, parameters, results, created_at FROM backtest_runs WHERE user_id = :user_id ORDER BY created_at DESC LIMIT 30"), {"user_id": int(current_user["user_id"])}).mappings()
+    return {"backtests": [dict(row) for row in rows]}
+
+
+@app.post("/api/simulation/backtests", status_code=201)
+def run_backtest(
+    body: BacktestRequest,
+    current_user: Annotated[dict[str, object], Depends(require_data_editor)],
+    connection: Annotated[Connection, Depends(get_db)],
+) -> dict[str, object]:
+    candles = connection.execute(text("""SELECT candle.candle_time, candle.open, candle.high, candle.low, candle.close
+        FROM market_data AS candle JOIN currency_pairs AS pair ON pair.pair_id = candle.pair_id
+        WHERE pair.symbol = :symbol AND candle.timeframe = :timeframe AND candle.is_final = TRUE
+        ORDER BY candle.candle_time DESC LIMIT :limit"""), {"symbol": body.symbol, "timeframe": body.timeframe, "limit": body.limit}).mappings().all()
+    candles = list(reversed(candles))
+    if len(candles) < 15:
+        raise HTTPException(status_code=422, detail="At least 15 completed candles are required for RSI backtesting.")
+    closes = [float(row["close"]) for row in candles]
+    rsi = calculate_rsi(closes)
+    pip = 0.01 if body.symbol.endswith("JPY") else 0.0001
+    cost = (body.spread_pips + body.slippage_pips) * pip
+    position: str | None = None
+    entry = 0.0
+    entry_index = 0
+    trades: list[dict[str, object]] = []
+    equity = 0.0
+    peak = 0.0
+    max_drawdown = 0.0
+    for index, row in enumerate(candles):
+        value = rsi[index]
+        if value is not None and position is None and value <= body.oversold:
+            if index + 1 >= len(candles):
+                continue
+            position, entry, entry_index = "long", closes[index + 1] + cost / 2, index + 1
+        elif value is not None and position == "long" and value >= body.overbought:
+            exit_index = min(index + 1, len(candles) - 1)
+            exit_price = closes[exit_index] - cost / 2
+            pnl = (exit_price - entry) * body.quantity
+            equity += pnl
+            trades.append({"side": "long", "entry_time": candles[entry_index]["candle_time"].isoformat(), "exit_time": candles[exit_index]["candle_time"].isoformat(), "entry_price": round(entry, 8), "exit_price": round(exit_price, 8), "pnl": round(pnl, 2)})
+            position = None
+        elif value is not None and position is None and value >= body.overbought:
+            if index + 1 >= len(candles):
+                continue
+            position, entry, entry_index = "short", closes[index + 1] - cost / 2, index + 1
+        elif value is not None and position == "short" and value <= body.oversold:
+            exit_index = min(index + 1, len(candles) - 1)
+            exit_price = closes[exit_index] + cost / 2
+            pnl = (entry - exit_price) * body.quantity
+            equity += pnl
+            trades.append({"side": "short", "entry_time": candles[entry_index]["candle_time"].isoformat(), "exit_time": candles[exit_index]["candle_time"].isoformat(), "entry_price": round(entry, 8), "exit_price": round(exit_price, 8), "pnl": round(pnl, 2)})
+            position = None
+        if position == "long":
+            marked_equity = equity + (closes[index] - entry) * body.quantity
+        elif position == "short":
+            marked_equity = equity + (entry - closes[index]) * body.quantity
+        else:
+            marked_equity = equity
+        peak = max(peak, marked_equity)
+        max_drawdown = max(max_drawdown, peak - marked_equity)
+    if position:
+        exit_price = closes[-1] - cost / 2 if position == "long" else closes[-1] + cost / 2
+        pnl = (exit_price - entry) * body.quantity if position == "long" else (entry - exit_price) * body.quantity
+        equity += pnl
+        trades.append({"side": position, "entry_time": candles[entry_index]["candle_time"].isoformat(), "exit_time": candles[-1]["candle_time"].isoformat(), "entry_price": round(entry, 8), "exit_price": round(exit_price, 8), "pnl": round(pnl, 2), "forced_close": True})
+    wins = sum(1 for trade in trades if float(trade["pnl"]) > 0)
+    parameters = {"oversold": body.oversold, "overbought": body.overbought, "quantity": body.quantity, "spread_pips": body.spread_pips, "slippage_pips": body.slippage_pips, "candles": len(candles)}
+    results = {"trade_count": len(trades), "win_rate": round(wins / len(trades) * 100, 2) if trades else 0, "net_pnl": round(equity, 2), "max_drawdown": round(max_drawdown, 2), "trades": trades}
+    saved = connection.execute(text("""INSERT INTO backtest_runs (user_id, symbol, timeframe, strategy, parameters, results)
+        VALUES (:user_id, :symbol, :timeframe, 'rsi_mean_reversion', CAST(:parameters AS jsonb), CAST(:results AS jsonb))
+        RETURNING backtest_id, symbol, timeframe, strategy, parameters, results, created_at"""),
+        {"user_id": int(current_user["user_id"]), "symbol": body.symbol, "timeframe": body.timeframe, "parameters": json.dumps(parameters), "results": json.dumps(results)}).mappings().one()
+    connection.commit()
+    return dict(saved)
 
 
 @app.get("/api/market/pairs")

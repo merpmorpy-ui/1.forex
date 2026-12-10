@@ -3,7 +3,18 @@ from collections.abc import Sequence
 from app.indicators import calculate_indicators
 
 
-def detect_candle_patterns(candles: Sequence[dict[str, float | int]]) -> list[dict[str, object]]:
+# Pattern -> the trend that must come before it for the textbook reversal setup.
+_REVERSAL_SETUPS = {
+    "hammer": "downtrend",
+    "bullish_engulfing": "downtrend",
+    "shooting_star": "uptrend",
+    "bearish_engulfing": "uptrend",
+}
+
+
+def detect_candle_patterns(
+    candles: Sequence[dict[str, float | int]], prior_regime: str | None = None
+) -> list[dict[str, object]]:
     """Return transparent geometry-based patterns on the newest completed candle."""
     if not candles:
         return []
@@ -60,12 +71,25 @@ def detect_candle_patterns(candles: Sequence[dict[str, float | int]]) -> list[di
         elif current_bearish and previous_bullish and engulfs_previous and body >= previous_body:
             add("bearish_engulfing", "bearish", 0.70 + min((body / max(previous_body, 1e-12) - 1) * 0.1, 0.25))
 
+    # Context only: confidence is not changed, so stored scores stay comparable with old rows.
+    for match in matches:
+        setup = _REVERSAL_SETUPS.get(str(match["pattern_type"]))
+        if prior_regime in (None, "insufficient_data"):
+            context = "unknown"
+        elif setup is None:
+            context = "neutral"
+        else:
+            context = "with_setup" if prior_regime == setup else "no_setup"
+        match["details"]["prior_regime"] = prior_regime or "unknown"
+        match["details"]["trend_context"] = context
     return matches
 
 
-def classify_market_regime(candles: Sequence[dict[str, float | int]]) -> dict[str, object]:
+def classify_market_regime(
+    candles: Sequence[dict[str, float | int]], latest_values: dict[str, object] | None = None
+) -> dict[str, object]:
     """Classify direction from EMA separation scaled by ATR; this is a simple baseline."""
-    latest = calculate_indicators(candles)["latest"]
+    latest = latest_values or calculate_indicators(candles)["latest"]
     ema12 = latest["ema12"]
     ema26 = latest["ema26"]
     atr14 = latest["atr14"]

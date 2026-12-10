@@ -34,7 +34,7 @@ type IndicatorData = {
 type Instruction = { instruction_id: number; name: string; description: string; configuration: { indicator: 'rsi14' | 'macd'; operator: 'below' | 'above'; threshold: number }; priority: number; enabled: boolean };
 type AnalysisStatus = { status: 'not_started' | 'running' | 'stale'; last_run_at?: string | null; evaluated?: number; matched?: number; skipped?: number; timeframes?: string[] };
 type ActivityEntry = { log_id: number; instruction_id: number | null; instruction_name: string; execution_status: 'succeeded' | 'skipped' | 'failed'; output: { symbol: string; timeframe: string; candle_time: string; indicator: string; value: number | null; operator: string; threshold: number; matched: boolean; message: string }; executed_at: string };
-type MarketPattern = { pattern_id: number; symbol: string; timeframe: string; candle_time: string; pattern_type: string; direction: 'bullish' | 'bearish' | 'neutral'; confidence: number; details: Record<string, number> };
+type MarketPattern = { pattern_id: number; symbol: string; timeframe: string; candle_time: string; pattern_type: string; direction: 'bullish' | 'bearish' | 'neutral'; confidence: number; details: Record<string, number | string> };
 type MarketRegime = { regime_id: number; symbol: string; timeframe: string; candle_time: string; regime_type: 'uptrend' | 'downtrend' | 'ranging' | 'insufficient_data'; confidence: number; details: Record<string, number | string> };
 type PaperPosition = { position_id: number; symbol: string; side: 'long' | 'short'; quantity: number; entry_price: number; mark_price: number; unrealized_pnl: number; realized_pnl: number | null; opened_at: string; closed_at: string | null };
 type PaperAccount = { starting_balance: number; balance: number; equity: number; realized_pnl: number; unrealized_pnl: number };
@@ -49,6 +49,48 @@ function formatPrice(value: number | null) {
 function formatChange(value: number | null) {
   if (value === null) return 'No change data';
   return `${value > 0 ? '+' : ''}${value.toFixed(2)}%`;
+}
+
+const regimeName: Record<string, string> = {
+  uptrend: 'Uptrend', downtrend: 'Downtrend', ranging: 'Ranging', insufficient_data: 'Not enough data',
+};
+
+const badgeStyle = (color: string) => ({
+  display: 'inline-block' as const, padding: '1px 8px', borderRadius: 999, fontSize: 11,
+  lineHeight: '18px', border: `1px solid ${color}`, color, whiteSpace: 'nowrap' as const,
+});
+
+function RegimeShiftBadge({ regime }: { regime: MarketRegime }) {
+  const shift = regime.details.shift;
+  if (typeof shift !== 'string') return null;
+  const [from, to] = shift.split('->');
+  if (!from || !to) return null;
+  const fromName = regimeName[from] ?? from;
+  const toName = regimeName[to] ?? to;
+  return (
+    <span style={badgeStyle('#f5bd62')} title={`Regime changed from ${fromName} to ${toName} on this candle`}>
+      Shift: {fromName} → {toName}
+    </span>
+  );
+}
+
+const contextLabel: Record<string, { text: string; color: string }> = {
+  with_setup: { text: 'Reversal setup', color: '#39c996' },
+  no_setup: { text: 'No setup', color: '#91a0b4' },
+  neutral: { text: 'Trend-neutral', color: '#91a0b4' },
+  unknown: { text: 'Context unknown', color: '#5f6d80' },
+};
+
+function TrendContextBadge({ pattern }: { pattern: MarketPattern }) {
+  const context = pattern.details.trend_context;
+  if (typeof context !== 'string' || !contextLabel[context]) return null;
+  const prior = pattern.details.prior_regime;
+  const { text, color } = contextLabel[context];
+  return (
+    <span style={badgeStyle(color)} title={typeof prior === 'string' ? `Trend before this candle: ${regimeName[prior] ?? prior}` : undefined}>
+      {text}
+    </span>
+  );
 }
 
 function formatIndicator(value: number | null | undefined, digits = 5, ready = true) {

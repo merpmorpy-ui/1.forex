@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import { Activity, ArrowDownRight, ArrowUpRight, Bell, BookOpen, ChartNoAxesCombined, ChevronDown, CircleHelp, Clock3, LayoutDashboard, LogOut, Newspaper, Settings2, ShieldCheck, SlidersHorizontal, Sparkles, WalletCards } from 'lucide-react';
-import { CandlestickSeries, ColorType, CrosshairMode, createChart, LineSeries, type UTCTimestamp, type IChartApi, type ISeriesApi } from 'lightweight-charts';
-
+import { createChart, ColorType, CrosshairMode, CandlestickSeries, LineSeries, TickMarkType, type Time, type UTCTimestamp, type IChartApi, type ISeriesApi } from 'lightweight-charts';
 type AuthSession = { access_token: string; token_type: string; username: string; role: 'admin' | 'researcher' | 'viewer' };
 const apiBase = 'http://127.0.0.1:8000';
 const sessionKey = 'forex-ai-session';
@@ -153,7 +152,7 @@ function App() {
 
   useEffect(() => {
     if (!session?.access_token) return;
-    const timer = window.setInterval(() => setMarketRefresh((value) => value + 1), 15000);
+    const timer = window.setInterval(() => setMarketRefresh((value) => value + 1), 60000);
     return () => window.clearInterval(timer);
   }, [session?.access_token]);
 
@@ -557,6 +556,11 @@ function MiniChart({ values, chartId }: { values: number[]; chartId: string }) {
   return <div className="mini-chart"><svg viewBox="0 0 110 36" preserveAspectRatio="none"><defs><linearGradient id={fillId} x1="0" x2="0" y1="0" y2="1"><stop offset="0" stopColor={color} stopOpacity=".2"/><stop offset="1" stopColor={color} stopOpacity="0"/></linearGradient></defs><polygon points={`0,36 ${points} 110,36`} fill={`url(#${fillId})`}/><polyline points={points} fill="none" stroke={color} strokeWidth="1.7" vectorEffect="non-scaling-stroke"/></svg></div>;
 }
 
+const VISIBLE_CANDLES = 100;  // how many candles to show on load
+const RIGHT_OFFSET = 5;       // empty bars to the right of the newest candle
+const localTime = (seconds: number, options: Intl.DateTimeFormatOptions) =>
+  new Date(seconds * 1000).toLocaleString([], options);
+
 function CandlestickChart({ candles, indicators, resetKey }: { candles: Candle[]; indicators: IndicatorData | null; resetKey: string }) {
   const container = useRef<HTMLDivElement>(null);
   const chartRef = useRef<IChartApi | null>(null);
@@ -570,7 +574,13 @@ function CandlestickChart({ candles, indicators, resetKey }: { candles: Candle[]
       layout: { background: { type: ColorType.Solid, color: '#101722' }, textColor: '#91a0b4' },
       grid: { vertLines: { color: '#202a36' }, horzLines: { color: '#202a36' } },
       rightPriceScale: { borderColor: '#2a3542' },
-      timeScale: { borderColor: '#2a3542', timeVisible: true, secondsVisible: false },
+      localization: { timeFormatter: (time: Time) => localTime(Number(time), { dateStyle: 'medium', timeStyle: 'short' }) },
+      timeScale: {
+        borderColor: '#2a3542', timeVisible: true, secondsVisible: false, rightOffset: RIGHT_OFFSET,
+        tickMarkFormatter: (time: Time, type: TickMarkType) => type >= TickMarkType.Time
+          ? localTime(Number(time), { hour: '2-digit', minute: '2-digit' })
+          : localTime(Number(time), { day: 'numeric', month: 'short' }),
+      },
       crosshair: { mode: CrosshairMode.Normal },
     });
     seriesRef.current = {
@@ -587,13 +597,21 @@ function CandlestickChart({ candles, indicators, resetKey }: { candles: Candle[]
 
   useEffect(() => {
     const series = seriesRef.current;
-    if (!series || !chartRef.current) return;
+    const chart = chartRef.current;
+    if (!series || !chart) return;
+    const timeScale = chart.timeScale();
+    const firstView = fittedFor.current !== resetKey;
+    const atLatest = !firstView && timeScale.scrollPosition() >= RIGHT_OFFSET - 1;  // measured before the data changes
+
     series.candle.setData(candles.map((candle) => ({ ...candle, time: candle.time as UTCTimestamp })));
     series.sma.setData((indicators?.series.sma20 ?? []).map((point) => ({ time: point.time as UTCTimestamp, value: point.value })));
     series.ema.setData((indicators?.series.ema26 ?? []).map((point) => ({ time: point.time as UTCTimestamp, value: point.value })));
-    if (candles.length && fittedFor.current !== resetKey) {
-      chartRef.current.timeScale().fitContent();
+
+    if (candles.length && firstView) {
+      timeScale.setVisibleLogicalRange({ from: Math.max(0, candles.length - VISIBLE_CANDLES), to: candles.length - 1 + RIGHT_OFFSET });
       fittedFor.current = resetKey;
+    } else if (atLatest) {
+      timeScale.scrollToPosition(RIGHT_OFFSET, false);  // keep following the newest candle
     }
   }, [candles, indicators, resetKey]);
 

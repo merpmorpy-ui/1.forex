@@ -6,7 +6,9 @@ from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.analysis_runner import run_analysis_cycle
+from app.data_sources.forex.biquote import BiquoteProvider
 from app.database import get_engine
+from app.ingest import ingest_latest
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO").upper(),
@@ -19,6 +21,9 @@ LOCK_NAME = "forex_ai_completed_candle_analysis"
 def main() -> None:
     interval = max(15, int(os.getenv("ANALYSIS_INTERVAL_SECONDS", "60")))
     engine = get_engine()
+    ingest_enabled = os.getenv("INGEST_ENABLED", "true").strip().lower() not in ("0", "false", "no")
+    provider = BiquoteProvider() if ingest_enabled else None
+    last_ingest: float | None = None
     logger.info("Starting PostgreSQL-backed analysis scheduler (interval=%ss)", interval)
 
     with engine.connect() as connection:
@@ -29,8 +34,18 @@ def main() -> None:
             logger.error("Another scheduler instance already holds the database lock.")
             raise SystemExit(2)
         connection.commit()  # End SQLAlchemy's implicit transaction; the advisory lock is session-scoped.
+
         try:
             while True:
+                if provider is not None:
+                    try:
+                        # Catch up on the first pass and after the PC slept; otherwise fetch just the newest candles.
+                        catch_up = last_ingest is None or time.time() - last_ingest > interval * 5
+                        stored, failed = ingest_latest(engine, provider, catch_up=catch_up)
+                        last_ingest = time.time()
+                        logger.info("Ingest: %s new candles, %s failed fetches", stored, failed)
+                    except Exception:
+                        logger.exception("Candle ingest failed; analysis continues on stored data")
                 try:
                     result = run_analysis_cycle(connection)
                     connection.commit()
@@ -43,6 +58,8 @@ def main() -> None:
                     logger.exception("Unexpected error during analysis cycle")
                 time.sleep(interval)
         finally:
+            if provider is not None:
+                provider.close()
             connection.execute(
                 text("SELECT pg_advisory_unlock(hashtext(:lock_name))"), {"lock_name": LOCK_NAME}
             )

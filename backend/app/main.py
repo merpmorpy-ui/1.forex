@@ -364,7 +364,7 @@ def get_paper_account(
     positions = [paper_position_payload(row) for row in rows]
     realized = sum(float(item["realized_pnl"] or 0) for item in positions)
     unrealized = sum(float(item["unrealized_pnl"] or 0) for item in positions if item["closed_at"] is None)
-    return {"account": {**dict(account), "balance": round(float(account["starting_balance"]) + realized, 2), "equity": round(float(account["starting_balance"]) + realized + unrealized, 2), "realized_pnl": round(realized, 2), "unrealized_pnl": round(unrealized, 2)}, "positions": positions}
+    return {"account": {**dict(account), "starting_balance": float(account["starting_balance"]), "balance": round(float(account["starting_balance"]) + realized, 2), "equity": round(float(account["starting_balance"]) + realized + unrealized, 2), "realized_pnl": round(realized, 2), "unrealized_pnl": round(unrealized, 2)}, "positions": positions}
 
 
 @app.get("/api/simulation/ai")

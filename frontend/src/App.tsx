@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import { Activity, ArrowDownRight, ArrowUpRight, Bell, BookOpen, ChartNoAxesCombined, ChevronDown, CircleHelp, Clock3, LayoutDashboard, LogOut, Newspaper, Settings2, ShieldCheck, SlidersHorizontal, Sparkles, WalletCards } from 'lucide-react';
-import { CandlestickSeries, ColorType, CrosshairMode, createChart, LineSeries, type UTCTimestamp } from 'lightweight-charts';
+import { CandlestickSeries, ColorType, CrosshairMode, createChart, LineSeries, type UTCTimestamp, type IChartApi, type ISeriesApi } from 'lightweight-charts';
 
 type AuthSession = { access_token: string; token_type: string; username: string; role: 'admin' | 'researcher' | 'viewer' };
 const apiBase = 'http://127.0.0.1:8000';
@@ -153,7 +153,7 @@ function App() {
 
   useEffect(() => {
     if (!session?.access_token) return;
-    const timer = window.setInterval(() => setMarketRefresh((value) => value + 1), 60000);
+    const timer = window.setInterval(() => setMarketRefresh((value) => value + 1), 15000);
     return () => window.clearInterval(timer);
   }, [session?.access_token]);
 
@@ -168,8 +168,18 @@ function App() {
         ]);
         const [accountData, backtestData] = await Promise.all([accountResponse.json(), backtestResponse.json()]);
         if (!accountResponse.ok || !backtestResponse.ok) throw new Error('Simulator data could not be loaded. Apply the database schema update and try again.');
-        setPaperAccount(accountData.account as PaperAccount);
-        setPaperPositions(accountData.positions as PaperPosition[]);
+                const account = accountData.account as Record<keyof PaperAccount, unknown>;
+        setPaperAccount({
+          starting_balance: Number(account.starting_balance), balance: Number(account.balance),
+          equity: Number(account.equity), realized_pnl: Number(account.realized_pnl),
+          unrealized_pnl: Number(account.unrealized_pnl),
+        });
+        setPaperPositions((accountData.positions as Record<string, unknown>[]).map((position) => ({
+          ...(position as unknown as PaperPosition),
+          quantity: Number(position.quantity), entry_price: Number(position.entry_price),
+          mark_price: Number(position.mark_price), unrealized_pnl: Number(position.unrealized_pnl),
+          realized_pnl: position.realized_pnl == null ? null : Number(position.realized_pnl),
+        })));
         setBacktests(backtestData.backtests as Backtest[]);
         const aiData = await simulatorRequest('/api/simulation/ai') as { enabled: boolean; shared_learning: SharedLearning };
         setPaperAiEnabled(aiData.enabled);
@@ -449,7 +459,7 @@ function App() {
 
           <section className="panel candle-panel">
             <div className="panel-heading"><div><h2>Interactive candlestick chart</h2><p>{chartStatus}</p></div><div className="chart-controls"><label htmlFor="chart-pair">Pair</label><select id="chart-pair" className="timeframe-picker" value={selectedPair} onChange={(event) => setSelectedPair(event.target.value)} disabled={!pairs.length}>{pairs.map((pair) => <option key={pair.symbol} value={pair.symbol}>{pair.symbol}</option>)}</select></div></div>
-            {candles.length ? <CandlestickChart candles={candles} indicators={indicators}/> : <div className="candle-empty"><Activity size={20}/><strong>No candles to display</strong><span>{chartStatus}</span><small>Import a CSV or fetch practice candles, then refresh the chart.</small></div>}
+            {candles.length ? <CandlestickChart candles={candles} indicators={indicators} resetKey={`${selectedPair}-${timeframe}`} /> : <div className="candle-empty"><Activity size={20}/><strong>No candles to display</strong><span>{chartStatus}</span><small>Import a CSV or fetch practice candles, then refresh the chart.</small></div>}
             <section className="indicator-panel" aria-label="Core technical indicators">
               <div className="indicator-heading"><strong>Core technical indicators</strong><span>Calculated from completed {timeframe} candles</span></div>
               <div className="indicator-grid">
@@ -547,11 +557,14 @@ function MiniChart({ values, chartId }: { values: number[]; chartId: string }) {
   return <div className="mini-chart"><svg viewBox="0 0 110 36" preserveAspectRatio="none"><defs><linearGradient id={fillId} x1="0" x2="0" y1="0" y2="1"><stop offset="0" stopColor={color} stopOpacity=".2"/><stop offset="1" stopColor={color} stopOpacity="0"/></linearGradient></defs><polygon points={`0,36 ${points} 110,36`} fill={`url(#${fillId})`}/><polyline points={points} fill="none" stroke={color} strokeWidth="1.7" vectorEffect="non-scaling-stroke"/></svg></div>;
 }
 
-function CandlestickChart({ candles, indicators }: { candles: Candle[]; indicators: IndicatorData | null }) {
+function CandlestickChart({ candles, indicators, resetKey }: { candles: Candle[]; indicators: IndicatorData | null; resetKey: string }) {
   const container = useRef<HTMLDivElement>(null);
+  const chartRef = useRef<IChartApi | null>(null);
+  const seriesRef = useRef<{ candle: ISeriesApi<'Candlestick'>; sma: ISeriesApi<'Line'>; ema: ISeriesApi<'Line'> } | null>(null);
+  const fittedFor = useRef('');
 
   useEffect(() => {
-    if (!container.current || !candles.length) return;
+    if (!container.current) return;
     const chart = createChart(container.current, {
       autoSize: true,
       layout: { background: { type: ColorType.Solid, color: '#101722' }, textColor: '#91a0b4' },
@@ -560,20 +573,30 @@ function CandlestickChart({ candles, indicators }: { candles: Candle[]; indicato
       timeScale: { borderColor: '#2a3542', timeVisible: true, secondsVisible: false },
       crosshair: { mode: CrosshairMode.Normal },
     });
-    const series = chart.addSeries(CandlestickSeries, {
-      upColor: '#39c996', downColor: '#e77979', borderVisible: false,
-      wickUpColor: '#39c996', wickDownColor: '#e77979',
-    });
-    series.setData(candles.map((candle) => ({ ...candle, time: candle.time as UTCTimestamp })));
-    const sma = chart.addSeries(LineSeries, { color: '#72a7ff', lineWidth: 2, title: 'SMA 20', priceLineVisible: false, lastValueVisible: true });
-    sma.setData((indicators?.series.sma20 ?? []).map((point) => ({ time: point.time as UTCTimestamp, value: point.value })));
-    const ema = chart.addSeries(LineSeries, { color: '#f5bd62', lineWidth: 2, title: 'EMA 26', priceLineVisible: false, lastValueVisible: true });
-    ema.setData((indicators?.series.ema26 ?? []).map((point) => ({ time: point.time as UTCTimestamp, value: point.value })));
-    chart.timeScale().fitContent();
-    return () => chart.remove();
-  }, [candles, indicators]);
+    seriesRef.current = {
+      candle: chart.addSeries(CandlestickSeries, {
+        upColor: '#39c996', downColor: '#e77979', borderVisible: false,
+        wickUpColor: '#39c996', wickDownColor: '#e77979',
+      }),
+      sma: chart.addSeries(LineSeries, { color: '#72a7ff', lineWidth: 2, title: 'SMA 20', priceLineVisible: false, lastValueVisible: true }),
+      ema: chart.addSeries(LineSeries, { color: '#f5bd62', lineWidth: 2, title: 'EMA 26', priceLineVisible: false, lastValueVisible: true }),
+    };
+    chartRef.current = chart;
+    return () => { chart.remove(); chartRef.current = null; seriesRef.current = null; fittedFor.current = ''; };
+  }, []);
+
+  useEffect(() => {
+    const series = seriesRef.current;
+    if (!series || !chartRef.current) return;
+    series.candle.setData(candles.map((candle) => ({ ...candle, time: candle.time as UTCTimestamp })));
+    series.sma.setData((indicators?.series.sma20 ?? []).map((point) => ({ time: point.time as UTCTimestamp, value: point.value })));
+    series.ema.setData((indicators?.series.ema26 ?? []).map((point) => ({ time: point.time as UTCTimestamp, value: point.value })));
+    if (candles.length && fittedFor.current !== resetKey) {
+      chartRef.current.timeScale().fitContent();
+      fittedFor.current = resetKey;
+    }
+  }, [candles, indicators, resetKey]);
 
   return <div className="candlestick-canvas" ref={container} role="img" aria-label="Interactive candlestick chart"/>;
 }
-
 export default App;

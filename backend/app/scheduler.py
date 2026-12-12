@@ -9,6 +9,7 @@ from app.analysis_runner import run_analysis_cycle
 from app.data_sources.forex.biquote import BiquoteProvider
 from app.database import get_engine
 from app.ingest import ingest_latest
+from app.news_runner import run_news_cycle
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO").upper(),
@@ -37,6 +38,8 @@ def main() -> None:
         connection.commit()  # End SQLAlchemy's implicit transaction; the advisory lock is session-scoped.
 
         try:
+            news_interval = max(60, int(os.getenv("NEWS_POLL_SECONDS", "300")))
+            last_news: float | None = None
             while True:
                 if provider is not None:
                     try:
@@ -47,6 +50,12 @@ def main() -> None:
                         logger.info("Ingest: %s new candles, %s failed fetches", stored, failed)
                     except Exception:
                         logger.exception("Candle ingest failed; analysis continues on stored data")
+                if last_news is None or time.time() - last_news >= news_interval:
+                    try:
+                        logger.info("News: %s", run_news_cycle(engine))
+                    except Exception:
+                        logger.exception("News cycle failed; analysis continues")
+                    last_news = time.time()
                 try:
                     result = run_analysis_cycle(connection)
                     connection.commit()

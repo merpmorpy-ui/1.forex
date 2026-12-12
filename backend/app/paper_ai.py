@@ -14,15 +14,16 @@ from app.paper_ai_learning import learn_from_closed_trades, load_multipliers, lo
 from app.currency import usd_factor
 from app.volume_profile import profile_features
 from sqlalchemy import Connection, text
+from app.news_context import news_features
 
-STRATEGY_VERSION = "scored-v2-adaptive"
+STRATEGY_VERSION = "scored-v3-news"
 HIGHER_TIMEFRAME = {"M1": "M15", "M5": "M15", "M15": "H1", "M30": "H4", "H1": "H4", "H4": "D1"}
 TF_MINUTES = {"M1": 1, "M5": 5, "M15": 15, "M30": 30, "H1": 60, "H4": 240, "D1": 1440}
 BULLISH = frozenset({"hammer", "bullish_engulfing"})
 BEARISH = frozenset({"shooting_star", "bearish_engulfing"})
 # Step B will learn these. Each is the score added when the signal is present (subtracted for the bearish side).
 WEIGHTS = {"pattern_with_setup": 1.5, "pattern_no_setup": 0.6, "rsi_extreme": 1.0, "rsi_lean": 0.4,
-           "regime_shift": 0.5, "higher_timeframe": 0.5, "macd": 0.3, "volume_profile": 0.4}
+           "regime_shift": 0.5, "higher_timeframe": 0.5, "macd": 0.3, "volume_profile": 0.4, "news": 0.3}
 
 
 def _config() -> dict[str, Any]:
@@ -96,6 +97,9 @@ def score_setup(features: dict[str, Any], weights: dict[str, float] = WEIGHTS,
         put("volume_profile", weights["volume_profile"])
     elif vp_position == "above_value":
         put("volume_profile", -weights["volume_profile"])
+    bias = features.get("news_bias")  # -1..1 for this pair; a small modifier that cannot trigger a trade alone
+    if bias:
+        put("news", weights["news"] * max(-1.0, min(1.0, float(bias))))
     histogram = features.get("macd_histogram")
     if histogram:
         put("macd", weights["macd"] if histogram > 0 else -weights["macd"])
@@ -171,7 +175,8 @@ def _close(connection: Connection, account_id: int, pair_id: int, timeframe: str
     side, entry = position["side"], float(position["entry_price"])
     direction = 1 if side == "long" else -1
     exit_price = round(level - half_spread if side == "long" else level + half_spread, 6)
-    pnl = round((exit_price - entry) * direction * float(position["quantity"]), 2)
+    pnl = round((exit_price - entry) * direction * float(position["quantity"])
+        * usd_factor(position["symbol"], exit_price), 2)
     risk = abs(entry - float(position["stop_price"]))
     r_multiple = round((exit_price - entry) * direction / risk, 3) if risk else None
     connection.execute(
@@ -203,8 +208,9 @@ def run_paper_ai(connection: Connection, pair_id: int, symbol: str, timeframe: s
         
     multipliers = load_multipliers(connection)
     features = _load_features(connection, pair_id, timeframe, candle_time, indicators.get("rsi14"),
-        features.update(profile_features(series)),
-        indicators.get("macd_histogram")), 
+        indicators.get("macd_histogram"))
+    features.update(profile_features(series))
+    features.update(news_features(connection, symbol, candle_time, timeframe))
     result = score_setup(features, WEIGHTS, multipliers)
     decision = decide(result["score"], config["min_score"])
     record = {"strategy_version": STRATEGY_VERSION, "score": result["score"], "components": result["components"],
@@ -213,7 +219,8 @@ def run_paper_ai(connection: Connection, pair_id: int, symbol: str, timeframe: s
               "higher_timeframe": features["higher_timeframe"], "higher_regime": features["higher_regime"],
               "patterns": features["patterns"],
               "multipliers": result["multipliers"], "macd_histogram": features["macd_histogram"],
-              "vp": features["vp"], "vp_position": features["vp_position"]}
+              "vp": features["vp"], "vp_position": features["vp_position"],               "news_bias": features["news_bias"], "news_items": features["news_items"],
+              "news_blackout": features["news_blackout"], "news_event": features["news_event"],}
     half = _half_spread(symbol, config["spread_pips"])
     actions = 0
 
@@ -254,9 +261,11 @@ def run_paper_ai(connection: Connection, pair_id: int, symbol: str, timeframe: s
             text("""SELECT COUNT(*) FROM simulated_positions
                    WHERE account_id = :account_id AND closed_at IS NULL AND opened_by = 'ai'"""),
             {"account_id": account_id}).scalar()
-        if decision is None or int(open_count) >= config["max_open"]:
+        blocked = ("news_blackout" if features["news_blackout"] else
+            "max_open" if int(open_count) >= config["max_open"] else None)
+        if decision is None or blocked:
             _event(connection, account_id, pair_id, timeframe, candle_time, "hold",
-                   {**record, "blocked": "max_open" if decision else None})
+                   {**record, "blocked": blocked if decision else None})
             continue
         long = decision == "long"
         entry = close + half if long else close - half

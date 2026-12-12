@@ -10,17 +10,19 @@ import json
 import os
 from datetime import datetime, timezone
 from typing import Any
-
+from app.paper_ai_learning import learn_from_closed_trades, load_multipliers, lookup_multiplier
+from app.currency import usd_factor
+from app.volume_profile import profile_features
 from sqlalchemy import Connection, text
 
-STRATEGY_VERSION = "scored-v1"
+STRATEGY_VERSION = "scored-v2-adaptive"
 HIGHER_TIMEFRAME = {"M1": "M15", "M5": "M15", "M15": "H1", "M30": "H4", "H1": "H4", "H4": "D1"}
 TF_MINUTES = {"M1": 1, "M5": 5, "M15": 15, "M30": 30, "H1": 60, "H4": 240, "D1": 1440}
 BULLISH = frozenset({"hammer", "bullish_engulfing"})
 BEARISH = frozenset({"shooting_star", "bearish_engulfing"})
 # Step B will learn these. Each is the score added when the signal is present (subtracted for the bearish side).
 WEIGHTS = {"pattern_with_setup": 1.5, "pattern_no_setup": 0.6, "rsi_extreme": 1.0, "rsi_lean": 0.4,
-           "regime_shift": 0.5, "higher_timeframe": 0.5}
+           "regime_shift": 0.5, "higher_timeframe": 0.5, "macd": 0.3, "volume_profile": 0.4}
 
 
 def _config() -> dict[str, Any]:
@@ -46,39 +48,59 @@ def _as_dict(value: Any) -> dict[str, Any]:
     return json.loads(value) if value else {}
 
 
-def score_setup(features: dict[str, Any], weights: dict[str, float] = WEIGHTS) -> dict[str, Any]:
-    """Turn the stored analysis into one signed score: positive is bullish, negative is bearish."""
+def score_setup(features: dict[str, Any], weights: dict[str, float] = WEIGHTS,
+                multipliers: dict[str, float] | None = None) -> dict[str, Any]:
+    """Signed score: positive is bullish, negative is bearish. `multipliers` are the learned scale factors."""
+    multipliers = multipliers or {}
+    timeframe, regime = features.get("timeframe"), features.get("regime")
     parts: dict[str, float] = {}
+    applied: dict[str, float] = {}
+
+    def put(name: str, value: float) -> None:
+        factor = lookup_multiplier(multipliers, name, timeframe, regime)
+        parts[name] = parts.get(name, 0.0) + value * factor
+        if factor != 1.0:
+            applied[name] = factor
+
     for pattern in features.get("patterns", []):
         name = pattern["pattern_type"]
         sign = 1 if name in BULLISH else -1 if name in BEARISH else 0
         if sign:
             key = "pattern_with_setup" if pattern.get("trend_context") == "with_setup" else "pattern_no_setup"
-            parts[name] = parts.get(name, 0.0) + sign * weights[key] * float(pattern["confidence"])
+            put(name, sign * weights[key] * float(pattern["confidence"]))
     rsi = features.get("rsi14")
     if rsi is not None:
         rsi = float(rsi)
         if rsi <= 30:
-            parts["rsi"] = weights["rsi_extreme"]
+            put("rsi", weights["rsi_extreme"])
         elif rsi <= 40:
-            parts["rsi"] = weights["rsi_lean"]
+            put("rsi", weights["rsi_lean"])
         elif rsi >= 70:
-            parts["rsi"] = -weights["rsi_extreme"]
+            put("rsi", -weights["rsi_extreme"])
         elif rsi >= 60:
-            parts["rsi"] = -weights["rsi_lean"]
+            put("rsi", -weights["rsi_lean"])
     shift = features.get("regime_shift") or ""
     if shift.endswith("->uptrend"):
-        parts["regime_shift"] = weights["regime_shift"]
+        put("regime_shift", weights["regime_shift"])
     elif shift.endswith("->downtrend"):
-        parts["regime_shift"] = -weights["regime_shift"]
+        put("regime_shift", -weights["regime_shift"])
     if sum(parts.values()):  # the higher timeframe only confirms or weakens a signal that already exists
         higher = features.get("higher_regime")
         if higher == "uptrend":
-            parts["higher_timeframe"] = weights["higher_timeframe"]
+            put("higher_timeframe", weights["higher_timeframe"])
         elif higher == "downtrend":
-            parts["higher_timeframe"] = -weights["higher_timeframe"]
-    return {"score": round(sum(parts.values()), 3), "components": {k: round(v, 3) for k, v in parts.items()}}
-
+            put("higher_timeframe", -weights["higher_timeframe"])
+    # Supporting signals come after the higher-timeframe check, so they can never switch it on by themselves.
+    vp_position = features.get("vp_position")  # price outside the value area leans back toward it
+    if vp_position == "below_value":
+        put("volume_profile", weights["volume_profile"])
+    elif vp_position == "above_value":
+        put("volume_profile", -weights["volume_profile"])
+    histogram = features.get("macd_histogram")
+    if histogram:
+        put("macd", weights["macd"] if histogram > 0 else -weights["macd"])
+    return {"score": round(sum(parts.values()), 3), "components": {k: round(v, 3) for k, v in parts.items()},
+            "multipliers": {k: round(v, 3) for k, v in applied.items()}}
 
 def decide(score: float, min_score: float) -> str | None:
     return "long" if score >= min_score else "short" if score <= -min_score else None
@@ -113,7 +135,7 @@ def _event(connection: Connection, account_id: int, pair_id: int, timeframe: str
 
 
 def _load_features(connection: Connection, pair_id: int, timeframe: str, candle_time: datetime,
-                   rsi14: Any) -> dict[str, Any]:
+                   rsi14: Any, macd_histogram: Any = None) -> dict[str, Any]:
     patterns = [
         {"pattern_type": row["pattern_type"], "confidence": float(row["confidence"]),
          "trend_context": _as_dict(row["details"]).get("trend_context", "unknown")}
@@ -139,7 +161,9 @@ def _load_features(connection: Connection, pair_id: int, timeframe: str, candle_
     return {"patterns": patterns, "rsi14": None if rsi14 is None else float(rsi14),
             "regime": regime["regime_type"] if regime else None,
             "regime_shift": _as_dict(regime["details"]).get("shift") if regime else None,
-            "higher_timeframe": higher, "higher_regime": higher_regime}
+            "higher_timeframe": higher, "higher_regime": higher_regime,
+            "timeframe": timeframe,
+            "macd_histogram": None if macd_histogram is None else float(macd_histogram)}
 
 
 def _close(connection: Connection, account_id: int, pair_id: int, timeframe: str, candle_time: datetime,
@@ -154,7 +178,7 @@ def _close(connection: Connection, account_id: int, pair_id: int, timeframe: str
         text("""UPDATE simulated_positions SET exit_price = :price, closed_at = :closed_at, exit_reason = :reason
                WHERE position_id = :position_id AND closed_at IS NULL"""),
         {"price": exit_price, "closed_at": closed_at, "reason": reason, "position_id": position["position_id"]})
-    outcome = {"exit_reason": reason, "r_multiple": r_multiple, "exit_price": exit_price}
+    outcome = {"exit_reason": reason, "r_multiple": r_multiple, "exit_price": exit_price, "pnl_currency": "USD"}
     connection.execute(
         text("""UPDATE shared_ai_trade_events SET outcome_pnl = :pnl, features = features || CAST(:outcome AS jsonb)
                WHERE account_id = :account_id AND action IN ('open_long', 'open_short')
@@ -176,15 +200,20 @@ def run_paper_ai(connection: Connection, pair_id: int, symbol: str, timeframe: s
         WHERE setting.enabled = TRUE ORDER BY account.account_id""")).scalars().all()
     if not accounts:
         return 0
-
-    features = _load_features(connection, pair_id, timeframe, candle_time, indicators.get("rsi14"))
-    result = score_setup(features)
+        
+    multipliers = load_multipliers(connection)
+    features = _load_features(connection, pair_id, timeframe, candle_time, indicators.get("rsi14"),
+        features.update(profile_features(series)),
+        indicators.get("macd_histogram")), 
+    result = score_setup(features, WEIGHTS, multipliers)
     decision = decide(result["score"], config["min_score"])
     record = {"strategy_version": STRATEGY_VERSION, "score": result["score"], "components": result["components"],
               "decision": decision, "rsi14": features["rsi14"], "atr14": float(atr), "close": close,
               "regime": features["regime"], "regime_shift": features["regime_shift"],
               "higher_timeframe": features["higher_timeframe"], "higher_regime": features["higher_regime"],
-              "patterns": features["patterns"]}
+              "patterns": features["patterns"],
+              "multipliers": result["multipliers"], "macd_histogram": features["macd_histogram"],
+              "vp": features["vp"], "vp_position": features["vp_position"]}
     half = _half_spread(symbol, config["spread_pips"])
     actions = 0
 
@@ -196,7 +225,7 @@ def run_paper_ai(connection: Connection, pair_id: int, symbol: str, timeframe: s
         ).first():
             continue  # this candle was already decided; the scheduler revisits the newest candle every cycle
         position = connection.execute(
-            text("""SELECT position_id, side, quantity, entry_price, stop_price, target_price, opened_at, timeframe
+            text("""SELECT position_id, symbol, side, quantity, entry_price, stop_price, target_price, opened_at, timeframe
                    FROM simulated_positions
                    WHERE account_id = :account_id AND symbol = :symbol AND closed_at IS NULL
                      AND opened_by = 'ai' AND stop_price IS NOT NULL ORDER BY opened_at DESC LIMIT 1"""),
@@ -245,4 +274,6 @@ def run_paper_ai(connection: Connection, pair_id: int, symbol: str, timeframe: s
                {**record, "position_id": int(position_id), "entry_price": round(entry, 6),
                 "stop_price": round(stop, 6), "target_price": round(target, 6)})
         actions += 1
+    if actions:
+        learn_from_closed_trades(connection)
     return actions

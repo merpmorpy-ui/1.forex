@@ -24,6 +24,7 @@ from app.security import (
     require_admin,
     verify_password,
 )
+from app.currency import usd_factor
 
 app = FastAPI(title="FOREX-AI API", version="0.1.0")
 
@@ -95,8 +96,8 @@ def paper_position_payload(row: object) -> dict[str, object]:
     mark = float(position["mark_price"])
     quantity = float(position["quantity"])
     direction = 1 if position["side"] == "long" else -1
-    position["unrealized_pnl"] = round((mark - entry) * quantity * direction, 2) if position["closed_at"] is None else 0.0
-    position["realized_pnl"] = round((float(position["exit_price"]) - entry) * quantity * direction, 2) if position["exit_price"] is not None else None
+    position["unrealized_pnl"] = round((mark - entry) * quantity * direction * usd_factor(position["symbol"], mark), 2) if position["closed_at"] is None else 0.0
+    position["realized_pnl"] = round((float(position["exit_price"]) - entry) * quantity * direction * usd_factor(position["symbol"], float(position["exit_price"])), 2) if position["exit_price"] is not None else None
     return position
 
 
@@ -457,6 +458,9 @@ def run_backtest(
     rsi = calculate_rsi(closes)
     pip = 0.01 if body.symbol.endswith("JPY") else 0.0001
     cost = (body.spread_pips + body.slippage_pips) * pip
+    usd = lambda price: usd_factor(body.symbol, price)
+    pnl = (exit_price - entry) * body.quantity * usd(exit_price)
+    pnl = (entry - exit_price) * body.quantity * usd(exit_price)
     position: str | None = None
     entry = 0.0
     entry_index = 0
@@ -489,16 +493,16 @@ def run_backtest(
             trades.append({"side": "short", "entry_time": candles[entry_index]["candle_time"].isoformat(), "exit_time": candles[exit_index]["candle_time"].isoformat(), "entry_price": round(entry, 8), "exit_price": round(exit_price, 8), "pnl": round(pnl, 2)})
             position = None
         if position == "long":
-            marked_equity = equity + (closes[index] - entry) * body.quantity
+            equity + (closes[index] - entry) * body.quantity * usd(closes[index])
         elif position == "short":
-            marked_equity = equity + (entry - closes[index]) * body.quantity
+            equity + (entry - closes[index]) * body.quantity * usd(closes[index])
         else:
             marked_equity = equity
         peak = max(peak, marked_equity)
         max_drawdown = max(max_drawdown, peak - marked_equity)
     if position:
         exit_price = closes[-1] - cost / 2 if position == "long" else closes[-1] + cost / 2
-        pnl = (exit_price - entry) * body.quantity if position == "long" else (entry - exit_price) * body.quantity
+        pnl = ((exit_price - entry) if position == "long" else (entry - exit_price)) * body.quantity * usd(exit_price)
         equity += pnl
         trades.append({"side": position, "entry_time": candles[entry_index]["candle_time"].isoformat(), "exit_time": candles[-1]["candle_time"].isoformat(), "entry_price": round(entry, 8), "exit_price": round(exit_price, 8), "pnl": round(pnl, 2), "forced_close": True})
     wins = sum(1 for trade in trades if float(trade["pnl"]) > 0)

@@ -7,6 +7,7 @@ from typing import Any
 
 from sqlalchemy import Connection, text
 
+from app.paper_ai import run_paper_ai
 from app.database import get_engine
 from app.indicators import calculate_indicators
 from app.market_structure import classify_market_regime, detect_candle_patterns
@@ -252,7 +253,6 @@ def run_analysis_cycle(connection: Connection | None = None) -> dict[str, int | 
                         for row in reversed(candles)
                     ]
                     values = calculate_indicators(series)["latest"]
-                    ai_actions += _run_paper_ai(active_connection, int(pair["pair_id"]), str(pair["symbol"]), timeframe, latest["candle_time"], series, values)
                     times = [row["candle_time"] for row in reversed(candles)]
                     for index in _indexes_to_analyze(active_connection, pair["pair_id"], timeframe, times):
                         saved_regimes, saved_patterns = _analyze_candle(
@@ -262,6 +262,14 @@ def run_analysis_cycle(connection: Connection | None = None) -> dict[str, int | 
                         )
                         regimes_saved += saved_regimes
                         patterns_saved += saved_patterns
+                    try:
+                        with active_connection.begin_nested():
+                            ai_actions += run_paper_ai(
+                                active_connection, int(pair["pair_id"]), str(pair["symbol"]), timeframe,
+                                latest["candle_time"], series, values,
+                            )
+                    except Exception:
+                        logger.exception("Paper AI failed for %s %s; analysis continues", pair["symbol"], timeframe)
 
                     for instruction in instructions:
                         checkpoint_name = (

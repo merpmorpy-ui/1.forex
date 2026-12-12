@@ -92,6 +92,7 @@ function TrendContextBadge({ pattern }: { pattern: MarketPattern }) {
   );
 }
 
+
 function formatIndicator(value: number | null | undefined, digits = 5, ready = true) {
   return value == null ? ready ? '—' : 'Need more candles' : value.toFixed(digits);
 }
@@ -477,7 +478,7 @@ function App() {
 
           <div className="lower-grid"><section className="panel activity-panel"><div className="panel-heading"><div><h2>Analysis activity</h2><p>Recent checks from enabled instructions</p></div><button className="subtle-button"><span className="live-dot"/> Live</button></div>{activityEntries.length ? <div className="activity-list">{activityEntries.map((entry) => <article className="activity-entry" key={entry.log_id}><span className={`activity-mark ${entry.output.matched ? 'matched' : entry.execution_status === 'skipped' ? 'skipped' : ''}`}/><div className="activity-entry-copy"><strong>{entry.instruction_name}</strong><span>{entry.output.symbol} · {entry.output.timeframe} · {entry.output.indicator?.toUpperCase() ?? 'Indicator'} {entry.output.value == null ? 'not ready' : entry.output.value.toFixed(5)}</span><small>{entry.output.message}{entry.output.value == null ? '' : ` · ${entry.output.operator} ${entry.output.threshold}`}</small></div><div className="activity-entry-meta"><strong className={entry.output.matched ? 'matched-text' : ''}>{entry.execution_status === 'skipped' ? 'Waiting' : entry.output.matched ? 'Matched' : 'No match'}</strong><time>{new Date(entry.executed_at).toLocaleString()}</time></div></article>)}</div> : <div className="activity-empty"><div className="empty-icon"><Sparkles size={19}/></div><strong>No analysis results yet</strong><p>{activityStatus}</p><button className="outline-action" onClick={() => setActive('AI instructions')}>Review instructions <span>→</span></button></div>}</section>
             <section className="panel readiness-panel"><div className="panel-heading"><div><h2>System readiness</h2><p>What’s connected to your workspace</p></div><button className="more-button">···</button></div><div className="readiness-list"><Readiness label="Market data" detail="PostgreSQL candles" state="Connected"/><Readiness label="Database" detail="PostgreSQL" state="Connected"/><Readiness label="Background tasks" detail={analysisStatus.last_run_at ? `Last check ${new Date(analysisStatus.last_run_at).toLocaleTimeString()}` : 'Waiting for scheduler'} state={analysisStatus.status === 'running' ? 'Running' : analysisStatus.status === 'stale' ? 'Stale' : 'Not running'}/></div><div className="readiness-foot"><BookOpen size={15}/><span>Analysis checks completed candles for enabled rules.</span><span className="arrow">→</span></div></section></div>
-          <div className="market-structure-grid"><section className="panel structure-panel"><div className="panel-heading"><div><h2>Detected candle patterns</h2><p>Simple OHLC geometry rules · newest results first</p></div></div>{marketPatterns.length ? <div className="structure-list">{marketPatterns.map((pattern) => <article className="structure-entry" key={pattern.pattern_id}><span className={`direction-badge ${pattern.direction}`}>{pattern.direction}</span><div><strong>{pattern.pattern_type.replaceAll('_', ' ')}</strong><span>{pattern.symbol} · {pattern.timeframe} · {new Date(pattern.candle_time).toLocaleString()}</span></div><small>{(pattern.confidence * 100).toFixed(0)}% rule score</small></article>)}</div> : <div className="structure-empty">No candle patterns detected yet. {structureStatus}</div>}</section>
+          <div className="market-structure-grid"><section className="panel structure-panel"><div className="panel-heading"><div><h2>Detected candle patterns</h2><p>Simple OHLC geometry rules · newest results first</p></div></div>{marketPatterns.length ? <div className="structure-list">{marketPatterns.map((pattern) => <article className="structure-entry" key={pattern.pattern_id}><span className={`direction-badge ${pattern.direction}`}>{pattern.direction}</span><div><strong>{pattern.pattern_type.replaceAll('_', ' ')}</strong><span>{pattern.symbol} · {pattern.timeframe} · {formatLocalTime(pattern.candle_time)}.toLocaleString()</span></div><small>{(pattern.confidence * 100).toFixed(0)}% rule score</small></article>)}</div> : <div className="structure-empty">No candle patterns detected yet. {structureStatus}</div>}</section>
             <section className="panel structure-panel"><div className="panel-heading"><div><h2>Market regimes</h2><p>EMA 12/26 direction scaled by ATR 14</p></div></div>{marketRegimes.length ? <div className="structure-list">{marketRegimes.map((regime) => <article className="structure-entry" key={regime.regime_id}><span className={`regime-badge ${regime.regime_type}`}>{regime.regime_type === 'insufficient_data' ? 'collecting history' : regime.regime_type}</span><div><strong>{regime.symbol} · {regime.timeframe}</strong><span>{new Date(regime.candle_time).toLocaleString()}{typeof regime.details.ema_distance_atr === 'number' ? ` · EMA gap ${regime.details.ema_distance_atr.toFixed(2)} ATR` : ''}</span></div><small>{regime.regime_type === 'insufficient_data' ? 'Need 26 candles' : `${(regime.confidence * 100).toFixed(0)}% rule score`}</small></article>)}</div> : <div className="structure-empty">{structureStatus}</div>}</section></div>
           <footer><span>FOREX-AI <i>·</i> Version 0.1</span><span>For research and simulation only <i>·</i> Not financial advice</span><span className="footer-status"><span className="live-dot"/> {apiStatus}</span></footer>
           </>}
@@ -560,6 +561,15 @@ const VISIBLE_CANDLES = 100;  // how many candles to show on load
 const RIGHT_OFFSET = 5;       // empty bars to the right of the newest candle
 const localTime = (seconds: number, options: Intl.DateTimeFormatOptions) =>
   new Date(seconds * 1000).toLocaleString([], options);
+
+const timeZoneLabel = new Intl.DateTimeFormat([], { timeZoneName: 'short' })
+  .formatToParts(new Date()).find((part) => part.type === 'timeZoneName')?.value ?? '';
+
+function formatLocalTime(value: string): string {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return '—';
+  return date.toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
+}
 
 function CandlestickChart({ candles, indicators, resetKey }: { candles: Candle[]; indicators: IndicatorData | null; resetKey: string }) {
   const container = useRef<HTMLDivElement>(null);

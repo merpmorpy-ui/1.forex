@@ -256,3 +256,8 @@ ON CONFLICT (source_name) DO NOTHING;
 -- Only if you ran this script as a user other than forex_app:
 -- GRANT SELECT, INSERT, UPDATE, DELETE ON economic_news, news_analysis, economic_events TO forex_app;
 -- GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO forex_app;
+
+
+-- FOREX-AI paper-trading AI, step D (simulator tab). Run against the forex_ai database, then append to backend/app/db/schema.sql.
+-- Per-user choice of which timeframes the AI trades. Existing rows keep the usual three.
+ALTER TABLE paper_ai_settings ADD COLUMN IF NOT EXISTS timeframes TEXT NOT NULL DEFAULT 'M15,H1,H4';

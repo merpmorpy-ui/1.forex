@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import { Activity, ArrowDownRight, ArrowUpRight, Bell, BookOpen, ChartNoAxesCombined, ChevronDown, CircleHelp, Clock3, LayoutDashboard, LogOut, Newspaper, Settings2, ShieldCheck, SlidersHorizontal, Sparkles, WalletCards } from 'lucide-react';
 import { createChart, ColorType, CrosshairMode, CandlestickSeries, LineSeries, TickMarkType, type Time, type UTCTimestamp, type IChartApi, type ISeriesApi } from 'lightweight-charts';
+import SimulatorPage from './SimulatorPage';
 type AuthSession = { access_token: string; token_type: string; username: string; role: 'admin' | 'researcher' | 'viewer' };
 const apiBase = 'http://127.0.0.1:8000';
 const sessionKey = 'forex-ai-session';
@@ -35,10 +36,6 @@ type AnalysisStatus = { status: 'not_started' | 'running' | 'stale'; last_run_at
 type ActivityEntry = { log_id: number; instruction_id: number | null; instruction_name: string; execution_status: 'succeeded' | 'skipped' | 'failed'; output: { symbol: string; timeframe: string; candle_time: string; indicator: string; value: number | null; operator: string; threshold: number; matched: boolean; message: string }; executed_at: string };
 type MarketPattern = { pattern_id: number; symbol: string; timeframe: string; candle_time: string; pattern_type: string; direction: 'bullish' | 'bearish' | 'neutral'; confidence: number; details: Record<string, number | string> };
 type MarketRegime = { regime_id: number; symbol: string; timeframe: string; candle_time: string; regime_type: 'uptrend' | 'downtrend' | 'ranging' | 'insufficient_data'; confidence: number; details: Record<string, number | string> };
-type PaperPosition = { position_id: number; symbol: string; side: 'long' | 'short'; quantity: number; entry_price: number; mark_price: number; unrealized_pnl: number; realized_pnl: number | null; opened_at: string; closed_at: string | null };
-type PaperAccount = { starting_balance: number; balance: number; equity: number; realized_pnl: number; unrealized_pnl: number };
-type Backtest = { backtest_id: number; symbol: string; timeframe: string; parameters: { oversold: number; overbought: number; candles: number }; results: { trade_count: number; win_rate: number; net_pnl: number; max_drawdown: number; trades: { side: string; entry_time: string; exit_time: string; pnl: number; forced_close?: boolean }[] }; created_at: string };
-type SharedLearning = { observations: number; win_rate: number; net_pnl: number; strategy_version: string };
 
 function formatPrice(value: number | null) {
   if (value === null) return '—';
@@ -126,14 +123,6 @@ function App() {
   const [instructionStatus, setInstructionStatus] = useState('');
   const [instructionForm, setInstructionForm] = useState({ name: '', description: '', indicator: 'rsi14' as 'rsi14' | 'macd', operator: 'below' as 'below' | 'above', threshold: '30', priority: '100' });
   const [chartStatus, setChartStatus] = useState('Choose a pair to view its candles.');
-  const [paperAccount, setPaperAccount] = useState<PaperAccount | null>(null);
-  const [paperPositions, setPaperPositions] = useState<PaperPosition[]>([]);
-  const [simStatus, setSimStatus] = useState('');
-  const [tradeForm, setTradeForm] = useState({ symbol: 'EUR/USD', side: 'long' as 'long' | 'short', quantity: '1000' });
-  const [backtestForm, setBacktestForm] = useState({ symbol: 'EUR/USD', timeframe: 'H1', oversold: '30', overbought: '70', quantity: '1000', spread_pips: '1', slippage_pips: '0.2', limit: '5000' });
-  const [backtests, setBacktests] = useState<Backtest[]>([]);
-  const [paperAiEnabled, setPaperAiEnabled] = useState(false);
-  const [sharedLearning, setSharedLearning] = useState<SharedLearning>({ observations: 0, win_rate: 0, net_pnl: 0, strategy_version: 'rsi14-fixed-v1' });
 
   useEffect(() => {
     fetch(`${apiBase}/api/health`)
@@ -157,38 +146,6 @@ function App() {
     return () => window.clearInterval(timer);
   }, [session?.access_token]);
 
-  useEffect(() => {
-    if (!session?.access_token) return;
-    const loadSimulator = async () => {
-      try {
-        const headers = { Authorization: `Bearer ${session.access_token}` };
-        const [accountResponse, backtestResponse] = await Promise.all([
-          fetch(`${apiBase}/api/simulation/account`, { headers }),
-          fetch(`${apiBase}/api/simulation/backtests`, { headers }),
-        ]);
-        const [accountData, backtestData] = await Promise.all([accountResponse.json(), backtestResponse.json()]);
-        if (!accountResponse.ok || !backtestResponse.ok) throw new Error('Simulator data could not be loaded. Apply the database schema update and try again.');
-                const account = accountData.account as Record<keyof PaperAccount, unknown>;
-        setPaperAccount({
-          starting_balance: Number(account.starting_balance), balance: Number(account.balance),
-          equity: Number(account.equity), realized_pnl: Number(account.realized_pnl),
-          unrealized_pnl: Number(account.unrealized_pnl),
-        });
-        setPaperPositions((accountData.positions as Record<string, unknown>[]).map((position) => ({
-          ...(position as unknown as PaperPosition),
-          quantity: Number(position.quantity), entry_price: Number(position.entry_price),
-          mark_price: Number(position.mark_price), unrealized_pnl: Number(position.unrealized_pnl),
-          realized_pnl: position.realized_pnl == null ? null : Number(position.realized_pnl),
-        })));
-        setBacktests(backtestData.backtests as Backtest[]);
-        const aiData = await simulatorRequest('/api/simulation/ai') as { enabled: boolean; shared_learning: SharedLearning };
-        setPaperAiEnabled(aiData.enabled);
-        setSharedLearning(aiData.shared_learning);
-        setSimStatus('');
-      } catch (error) { setSimStatus(error instanceof Error ? error.message : 'Simulator data could not be loaded.'); }
-    };
-    void loadSimulator();
-  }, [session?.access_token, marketRefresh]);
 
   useEffect(() => {
     if (!session?.access_token) return;
@@ -372,36 +329,7 @@ function App() {
     }
   }
 
-  async function simulatorRequest(path: string, method = 'GET', body?: object) {
-    if (!session) return null;
-    const response = await fetch(`${apiBase}${path}`, { method, headers: { Authorization: `Bearer ${session.access_token}`, ...(body ? { 'Content-Type': 'application/json' } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}) });
-    const data = await response.json();
-    if (!response.ok) throw new Error(data.detail ?? 'Simulator request failed.');
-    return data;
-  }
-
-  async function openPaperTrade(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault(); setSimStatus('Opening paper position…');
-    try { await simulatorRequest('/api/simulation/positions', 'POST', { ...tradeForm, quantity: Number(tradeForm.quantity) }); setMarketRefresh((value) => value + 1); setSimStatus('Paper position opened at the latest completed H1 close.'); }
-    catch (error) { setSimStatus(error instanceof Error ? error.message : 'Could not open paper position.'); }
-  }
-
-  async function closePaperTrade(positionId: number) {
-    setSimStatus('Closing paper position…');
-    try { await simulatorRequest(`/api/simulation/positions/${positionId}/close`, 'POST'); setMarketRefresh((value) => value + 1); setSimStatus('Paper position closed at the latest completed H1 close.'); }
-    catch (error) { setSimStatus(error instanceof Error ? error.message : 'Could not close paper position.'); }
-  }
-
-  async function submitBacktest(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault(); setSimStatus('Running historical backtest…');
-    try { const result = await simulatorRequest('/api/simulation/backtests', 'POST', { ...backtestForm, oversold: Number(backtestForm.oversold), overbought: Number(backtestForm.overbought), quantity: Number(backtestForm.quantity), spread_pips: Number(backtestForm.spread_pips), slippage_pips: Number(backtestForm.slippage_pips), limit: Number(backtestForm.limit) }) as Backtest; setBacktests((current) => [result, ...current.filter((item) => item.backtest_id !== result.backtest_id)]); setSimStatus('Backtest complete. Results were saved to your history.'); }
-    catch (error) { setSimStatus(error instanceof Error ? error.message : 'Backtest failed.'); }
-  }
-
-  async function togglePaperAi() {
-    try { const result = await simulatorRequest('/api/simulation/ai', 'PUT', { enabled: !paperAiEnabled }) as { enabled: boolean }; setPaperAiEnabled(result.enabled); setSimStatus(result.enabled ? 'Automated paper trading enabled. It will act on newly completed H1 candles.' : 'Automated paper trading paused.'); }
-    catch (error) { setSimStatus(error instanceof Error ? error.message : 'Could not update AI setting.'); }
-  }
+  
 
   if (!session) return <LoginScreen onLogin={signIn} />;
 
@@ -419,20 +347,8 @@ function App() {
       <main className="main-content">
         <header className="topbar"><div className="breadcrumbs">Workspace <span>/</span> <strong>{active}</strong></div><div className="topbar-right"><div className="market-open"><span className="live-dot" /> Market open</div><button className="icon-button" aria-label="Notifications"><Bell size={17} /><i /></button><div className="top-divider"/><div className="date-label"><Clock3 size={15}/> Tuesday, 4 Dec</div></div></header>
         <div className="page-content">
-          {active === 'Trading simulator' ? <section className="instruction-page">
-            <section className="welcome-row"><div><div className="eyebrow"><span className="eyebrow-line"/> PAPER TRADING & RESEARCH</div><h1>Trading simulator<span className="title-dot">.</span></h1><p className="subtitle">Practice positions and test an RSI strategy on stored completed candles.</p></div></section>
-            {simStatus && <p className="import-status" role="status">{simStatus}</p>}
-            <div className="sim-stat-grid">{[['Starting balance', paperAccount ? `$${paperAccount.starting_balance.toFixed(2)}` : '—'], ['Cash balance', paperAccount ? `$${paperAccount.balance.toFixed(2)}` : '—'], ['Paper equity', paperAccount ? `$${paperAccount.equity.toFixed(2)}` : '—'], ['Open P&L', paperAccount ? `${paperAccount.unrealized_pnl >= 0 ? '+' : ''}$${paperAccount.unrealized_pnl.toFixed(2)}` : '—']].map(([label, value]) => <article className="panel sim-stat" key={label}><span>{label}</span><strong>{value}</strong></article>)}</div>
-            <section className="panel instruction-panel"><div className="panel-heading"><div><h2>Automated paper trader</h2><p>RSI 14 on completed H1 candles · 1,000 units · virtual fills only · strategy changes require separate validation</p></div>{['admin', 'researcher'].includes(session.role) && <button className="outline-action" onClick={() => void togglePaperAi()}>{paperAiEnabled ? 'Pause AI' : 'Enable AI'}</button>}</div><div className="sim-learning-copy"><strong>Shared learning pool</strong><span>{sharedLearning.observations} closed trade outcomes · {sharedLearning.win_rate}% winning · net P&amp;L ${sharedLearning.net_pnl.toFixed(2)} across participating accounts</span><small>Accounts share anonymized trade features and outcomes. Results are recorded for analysis; the live strategy stays fixed until a separate out of sample validation process is implemented.</small></div></section>
-            <section className="panel instruction-panel"><div className="panel-heading"><div><h2>Paper positions</h2><p>Fills use the latest completed H1 close; P&L excludes spread and slippage.</p></div></div>
-              {['admin', 'researcher'].includes(session.role) && <form className="instruction-form" onSubmit={openPaperTrade}><label>Pair<select value={tradeForm.symbol} onChange={(event) => setTradeForm({ ...tradeForm, symbol: event.target.value })}>{['EUR/USD', 'GBP/USD', 'USD/JPY', 'AUD/USD'].map((pair) => <option key={pair}>{pair}</option>)}</select></label><label>Side<select value={tradeForm.side} onChange={(event) => setTradeForm({ ...tradeForm, side: event.target.value as 'long' | 'short' })}><option value="long">Long</option><option value="short">Short</option></select></label><label>Quantity<input type="number" min="0.01" max="1000000" step="any" required value={tradeForm.quantity} onChange={(event) => setTradeForm({ ...tradeForm, quantity: event.target.value })}/></label><button className="login-submit" type="submit">Open paper position →</button></form>}
-              <div className="sim-position-list">{paperPositions.length ? paperPositions.map((position) => <article className="instruction-card" key={position.position_id}><div className="instruction-card-copy"><strong>{position.symbol} · {position.side.toUpperCase()} · {Number(position.quantity).toLocaleString()}</strong><span>Entry {formatPrice(Number(position.entry_price))} · Mark {formatPrice(Number(position.mark_price))} · {new Date(position.opened_at).toLocaleString()}</span><small>{position.closed_at ? `Realized P&L ${Number(position.realized_pnl).toFixed(2)}` : `Unrealized P&L ${Number(position.unrealized_pnl).toFixed(2)}`}</small></div>{!position.closed_at && ['admin', 'researcher'].includes(session.role) && <button className="outline-action" onClick={() => void closePaperTrade(position.position_id)}>Close at latest H1</button>}</article>) : <div className="instruction-empty">No paper positions yet. Open one after importing completed H1 candles.</div>}</div>
-            </section>
-            <section className="panel instruction-panel"><div className="panel-heading"><div><h2>Historical RSI backtest</h2><p>Long at RSI ≤ oversold, short at RSI ≥ overbought; exit at the opposite threshold. Uses next available close and modeled transaction costs.</p></div></div>
-              {['admin', 'researcher'].includes(session.role) && <form className="instruction-form" onSubmit={submitBacktest}><label>Pair<select value={backtestForm.symbol} onChange={(event) => setBacktestForm({ ...backtestForm, symbol: event.target.value })}>{['EUR/USD', 'GBP/USD', 'USD/JPY', 'AUD/USD'].map((pair) => <option key={pair}>{pair}</option>)}</select></label><label>Timeframe<select value={backtestForm.timeframe} onChange={(event) => setBacktestForm({ ...backtestForm, timeframe: event.target.value })}>{['M1','M5','M15','M30','H1','H4','D1','W1','MN1'].map((item) => <option key={item}>{item}</option>)}</select></label><label>Oversold RSI<input type="number" min="1" max="49" value={backtestForm.oversold} onChange={(event) => setBacktestForm({ ...backtestForm, oversold: event.target.value })}/></label><label>Overbought RSI<input type="number" min="51" max="99" value={backtestForm.overbought} onChange={(event) => setBacktestForm({ ...backtestForm, overbought: event.target.value })}/></label><label>Units<input type="number" min="0.01" max="1000000" step="any" value={backtestForm.quantity} onChange={(event) => setBacktestForm({ ...backtestForm, quantity: event.target.value })}/></label><label>Spread (pips)<input type="number" min="0" max="100" step="any" value={backtestForm.spread_pips} onChange={(event) => setBacktestForm({ ...backtestForm, spread_pips: event.target.value })}/></label><label>Slippage (pips)<input type="number" min="0" max="100" step="any" value={backtestForm.slippage_pips} onChange={(event) => setBacktestForm({ ...backtestForm, slippage_pips: event.target.value })}/></label><label>Max candles<input type="number" min="100" max="20000" step="100" value={backtestForm.limit} onChange={(event) => setBacktestForm({ ...backtestForm, limit: event.target.value })}/></label><button className="login-submit" type="submit">Run backtest →</button></form>}
-              <div className="sim-position-list">{backtests.length ? backtests.map((item) => <article className="instruction-card" key={item.backtest_id}><div className="instruction-card-copy"><strong>{item.symbol} · {item.timeframe} · RSI {item.parameters.oversold}/{item.parameters.overbought}</strong><span>{item.parameters.candles} candles · {item.results.trade_count} closed trades · {item.results.win_rate}% wins · Max drawdown $ {item.results.max_drawdown.toFixed(2)}</span><small>Net P&L {item.results.net_pnl >= 0 ? '+' : ''}${item.results.net_pnl.toFixed(2)} · {new Date(item.created_at).toLocaleString()}</small></div></article>) : <div className="instruction-empty">No backtests saved yet. Import historical completed candles, then run a test.</div>}</div>
-            </section>
-          </section> : active === 'AI instructions' ? <section className="instruction-page">
+          {active === 'Trading simulator' ? <SimulatorPage session={session} refreshKey={marketRefresh} />
+           : active === 'AI instructions' ? <section className="instruction-page">
             <section className="welcome-row"><div><div className="eyebrow"><span className="eyebrow-line"/> RULE BASED RESEARCH</div><h1>AI instructions<span className="title-dot">.</span></h1><p className="subtitle">Create simple indicator conditions for future analysis.</p></div></section>
             <section className="panel instruction-panel"><div className="panel-heading"><div><h2>Instruction repository</h2><p>Instructions are stored disabled and do not place trades.</p></div><span className="instruction-count">{instructions.length} saved</span></div>
               {instructionStatus && <p className="import-status" role="status">{instructionStatus}</p>}

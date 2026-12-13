@@ -25,6 +25,8 @@ from app.security import (
     verify_password,
 )
 from app.currency import usd_factor
+from app.paper_ai import STRATEGY_VERSION, _config as paper_ai_config
+ 
 
 app = FastAPI(title="FOREX-AI API", version="0.1.0")
 
@@ -73,10 +75,9 @@ class InstructionUpdate(InstructionCreate):
     pass
 
 
-class PaperTradeCreate(BaseModel):
-    symbol: str = Field(pattern=r"^[A-Z]{3}/[A-Z]{3}$")
-    side: Literal["long", "short"]
-    quantity: float = Field(gt=0, le=1_000_000, allow_inf_nan=False)
+class PaperAiUpdate(BaseModel):
+    enabled: bool | None = None
+    timeframes: list[Literal["M15", "M30", "H1", "H4", "D1"]] | None = Field(default=None, max_length=5)
 
 
 class BacktestRequest(BaseModel):
@@ -353,83 +354,122 @@ def get_paper_account(
     connection.execute(text("INSERT INTO paper_accounts (user_id) VALUES (:user_id) ON CONFLICT (user_id) DO NOTHING"), {"user_id": user_id})
     account = connection.execute(text("SELECT account_id, starting_balance, created_at FROM paper_accounts WHERE user_id = :user_id"), {"user_id": user_id}).mappings().one()
     rows = connection.execute(text("""SELECT position.position_id, position.symbol, position.side, position.quantity,
-                    position.entry_price, position.exit_price, position.opened_at, position.closed_at,
-                    COALESCE(position.exit_price, latest.close, position.entry_price) AS mark_price
-             FROM simulated_positions AS position
-             LEFT JOIN LATERAL (
-               SELECT candle.close FROM market_data AS candle JOIN currency_pairs AS pair ON pair.pair_id = candle.pair_id
-               WHERE pair.symbol = position.symbol AND candle.timeframe = 'H1' AND candle.is_final = TRUE
-               ORDER BY candle.candle_time DESC LIMIT 1
-             ) AS latest ON TRUE
-             WHERE position.account_id = :account_id ORDER BY position.opened_at DESC LIMIT 200"""), {"account_id": account["account_id"]}).mappings()
+                position.entry_price, position.exit_price, position.opened_at, position.closed_at,
+                position.opened_by, position.timeframe, position.stop_price, position.target_price, position.exit_reason,
+                COALESCE(position.exit_price, latest.close, position.entry_price) AS mark_price
+            FROM simulated_positions AS position
+            LEFT JOIN LATERAL (
+                SELECT candle.close FROM market_data AS candle JOIN currency_pairs AS pair ON pair.pair_id = candle.pair_id
+                WHERE pair.symbol = position.symbol AND candle.timeframe = COALESCE(position.timeframe, 'H1') AND candle.is_final = TRUE
+                ORDER BY candle.candle_time DESC LIMIT 1
+            ) AS latest ON TRUE
+            WHERE position.account_id = :account_id ORDER BY position.opened_at DESC LIMIT 200"""), {"account_id": account["account_id"]}).mappings()
+
     positions = [paper_position_payload(row) for row in rows]
     realized = sum(float(item["realized_pnl"] or 0) for item in positions)
     unrealized = sum(float(item["unrealized_pnl"] or 0) for item in positions if item["closed_at"] is None)
     return {"account": {**dict(account), "starting_balance": float(account["starting_balance"]), "balance": round(float(account["starting_balance"]) + realized, 2), "equity": round(float(account["starting_balance"]) + realized + unrealized, 2), "realized_pnl": round(realized, 2), "unrealized_pnl": round(unrealized, 2)}, "positions": positions}
 
+def ai_decision_payload(row: object) -> dict[str, object]:
+    data = dict(row)
+    features = data["features"] if isinstance(data["features"], dict) else json.loads(data["features"] or "{}")
+    pnl = float(data["outcome_pnl"]) if data["outcome_pnl"] is not None else features.get("pnl")
+    return {
+        "event_id": data["event_id"], "symbol": data["symbol"], "timeframe": data["timeframe"],
+        "candle_time": data["candle_time"], "action": data["action"], "strategy_version": data["strategy_version"],
+        "score": features.get("score"), "decision": features.get("decision"),
+        "components": features.get("components") or {}, "blocked": features.get("blocked"),
+        "regime": features.get("regime"), "exit_reason": features.get("exit_reason"),
+        "r_multiple": features.get("r_multiple"), "pnl": pnl,
+        "news_bias": features.get("news_bias"), "news_event": features.get("news_event"),
+    }
+
 
 @app.get("/api/simulation/ai")
 def get_paper_ai(current_user: Annotated[dict[str, object], Depends(get_current_user)], connection: Annotated[Connection, Depends(get_db)]) -> dict[str, object]:
-    row = connection.execute(text("SELECT enabled FROM paper_ai_settings WHERE user_id = :user_id"), {"user_id": int(current_user["user_id"])}).scalar_one_or_none()
+    setting = connection.execute(text("SELECT enabled, timeframes FROM paper_ai_settings WHERE user_id = :user_id"), {"user_id": int(current_user["user_id"])}).mappings().one_or_none()
+    available = paper_ai_config()["timeframes"]
+    saved = str(setting["timeframes"]).split(",") if setting else available
     pool = connection.execute(text("""SELECT COUNT(*) AS observations,
         COALESCE(AVG(CASE WHEN outcome_pnl > 0 THEN 1.0 ELSE 0.0 END), 0) AS win_rate,
         COALESCE(SUM(outcome_pnl), 0) AS net_pnl FROM shared_ai_trade_events WHERE outcome_pnl IS NOT NULL""")).mappings().one()
-    return {"enabled": bool(row), "shared_learning": {"observations": int(pool["observations"]), "win_rate": round(float(pool["win_rate"]) * 100, 2), "net_pnl": round(float(pool["net_pnl"]), 2), "strategy_version": "rsi14-fixed-v1"}}
+    return {"enabled": bool(setting and setting["enabled"]), "timeframes": [tf for tf in available if tf in saved],
+            "available_timeframes": available,
+            "shared_learning": {"observations": int(pool["observations"]), "win_rate": round(float(pool["win_rate"]) * 100, 2),
+                                "net_pnl": round(float(pool["net_pnl"]), 2), "strategy_version": STRATEGY_VERSION}}
 
 
 @app.put("/api/simulation/ai")
-def set_paper_ai(body: dict[str, bool], current_user: Annotated[dict[str, object], Depends(require_data_editor)], connection: Annotated[Connection, Depends(get_db)]) -> dict[str, object]:
-    if "enabled" not in body or not isinstance(body["enabled"], bool):
-        raise HTTPException(status_code=422, detail="enabled must be a boolean.")
-    connection.execute(text("""INSERT INTO paper_ai_settings (user_id, enabled, updated_at) VALUES (:user_id, :enabled, now())
-        ON CONFLICT (user_id) DO UPDATE SET enabled = EXCLUDED.enabled, updated_at = now()"""), {"user_id": int(current_user["user_id"]), "enabled": body["enabled"]})
-    connection.commit()
-    return {"enabled": body["enabled"]}
-
-
-@app.post("/api/simulation/positions", status_code=201)
-def open_paper_position(
-    body: PaperTradeCreate,
-    current_user: Annotated[dict[str, object], Depends(require_data_editor)],
-    connection: Annotated[Connection, Depends(get_db)],
-) -> dict[str, object]:
-    row = connection.execute(text("""SELECT pair.symbol, candle.close FROM currency_pairs AS pair
-        JOIN market_data AS candle ON candle.pair_id = pair.pair_id
-        WHERE pair.symbol = :symbol AND candle.timeframe = 'H1' AND candle.is_final = TRUE
-        ORDER BY candle.candle_time DESC LIMIT 1"""), {"symbol": body.symbol}).mappings().one_or_none()
-    if row is None:
-        raise HTTPException(status_code=422, detail="A completed H1 candle is required to open a paper position.")
+def set_paper_ai(body: PaperAiUpdate, current_user: Annotated[dict[str, object], Depends(require_data_editor)], connection: Annotated[Connection, Depends(get_db)]) -> dict[str, object]:
+    if body.enabled is None and body.timeframes is None:
+        raise HTTPException(status_code=422, detail="Send enabled, timeframes, or both.")
+    available = paper_ai_config()["timeframes"]
+    chosen = None
+    if body.timeframes is not None:
+        chosen = [tf for tf in available if tf in body.timeframes]
+        if not chosen or len(chosen) != len(set(body.timeframes)):
+            raise HTTPException(status_code=422, detail=f"Choose at least one of: {', '.join(available)}.")
     user_id = int(current_user["user_id"])
-    connection.execute(text("INSERT INTO paper_accounts (user_id) VALUES (:user_id) ON CONFLICT (user_id) DO NOTHING"), {"user_id": user_id})
-    account_id = connection.execute(text("SELECT account_id FROM paper_accounts WHERE user_id = :user_id"), {"user_id": user_id}).scalar_one()
-    position = connection.execute(text("""INSERT INTO simulated_positions (account_id, symbol, side, quantity, entry_price)
-        VALUES (:account_id, :symbol, :side, :quantity, :price)
-        RETURNING position_id, symbol, side, quantity, entry_price, exit_price, opened_at, closed_at"""),
-        {"account_id": account_id, "symbol": body.symbol, "side": body.side, "quantity": body.quantity, "price": row["close"]}).mappings().one()
+    row = connection.execute(text("""INSERT INTO paper_ai_settings (user_id, enabled, timeframes, updated_at)
+        VALUES (:user_id, COALESCE(CAST(:enabled AS boolean), FALSE), COALESCE(CAST(:timeframes AS text), :default_timeframes), now())
+        ON CONFLICT (user_id) DO UPDATE SET enabled = COALESCE(CAST(:enabled AS boolean), paper_ai_settings.enabled),
+            timeframes = COALESCE(CAST(:timeframes AS text), paper_ai_settings.timeframes), updated_at = now()
+        RETURNING enabled, timeframes"""),
+        {"user_id": user_id, "enabled": body.enabled, "timeframes": ",".join(chosen) if chosen else None,
+         "default_timeframes": ",".join(available)}).mappings().one()
     connection.commit()
-    return paper_position_payload({**dict(position), "mark_price": row["close"]})
+    return {"enabled": bool(row["enabled"]), "timeframes": [tf for tf in available if tf in str(row["timeframes"]).split(",")]}
 
 
-@app.post("/api/simulation/positions/{position_id}/close")
-def close_paper_position(
-    position_id: int,
-    current_user: Annotated[dict[str, object], Depends(require_data_editor)],
+@app.get("/api/simulation/ai/decisions")
+def get_ai_decisions(
+    current_user: Annotated[dict[str, object], Depends(get_current_user)],
     connection: Annotated[Connection, Depends(get_db)],
-) -> dict[str, object]:
-    result = connection.execute(text("""UPDATE simulated_positions AS position SET exit_price = latest.close, closed_at = now()
-        FROM paper_accounts AS account, LATERAL (
-          SELECT candle.close FROM market_data AS candle JOIN currency_pairs AS pair ON pair.pair_id = candle.pair_id
-          WHERE pair.symbol = position.symbol AND candle.timeframe = 'H1' AND candle.is_final = TRUE ORDER BY candle.candle_time DESC LIMIT 1
-        ) AS latest
-        WHERE position.position_id = :position_id AND position.account_id = account.account_id
-          AND account.user_id = :user_id AND position.closed_at IS NULL
-        RETURNING position.position_id, position.symbol, position.side, position.quantity, position.entry_price,
-                  position.exit_price, position.opened_at, position.closed_at"""),
-        {"position_id": position_id, "user_id": int(current_user["user_id"])}).mappings().one_or_none()
-    if result is None:
-        raise HTTPException(status_code=404, detail="Open paper position not found.")
-    connection.commit()
-    return paper_position_payload({**dict(result), "mark_price": result["exit_price"]})
+    limit: int = Query(default=60, ge=1, le=200),
+    include_hold: bool = True,
+) -> dict[str, list[dict[str, object]]]:
+    rows = connection.execute(text("""SELECT event.event_id, pair.symbol, event.timeframe, event.candle_time, event.action,
+               event.strategy_version, event.features, event.outcome_pnl
+        FROM shared_ai_trade_events AS event
+        JOIN currency_pairs AS pair ON pair.pair_id = event.pair_id
+        JOIN paper_accounts AS account ON account.account_id = event.account_id
+        WHERE account.user_id = :user_id AND (:include_hold OR event.action <> 'hold')
+        ORDER BY event.candle_time DESC, event.event_id DESC LIMIT :limit"""),
+        {"user_id": int(current_user["user_id"]), "include_hold": include_hold, "limit": limit}).mappings()
+    return {"decisions": [ai_decision_payload(row) for row in rows]}
+
+
+@app.get("/api/simulation/ai/performance")
+def get_ai_performance(
+    _: Annotated[dict[str, object], Depends(get_current_user)],
+    connection: Annotated[Connection, Depends(get_db)],
+) -> dict[str, list[dict[str, object]]]:
+    # Closed trades of the scored strategies. Accounts that took the same signal count once.
+    trades = """WITH trades AS (
+        SELECT DISTINCT ON (event.pair_id, event.timeframe, event.candle_time, event.action)
+               event.timeframe, event.action, event.features, event.outcome_pnl,
+               (event.features->>'r_multiple')::numeric AS r
+        FROM shared_ai_trade_events AS event
+        WHERE event.action IN ('open_long', 'open_short') AND event.strategy_version LIKE 'scored-%'
+          AND event.features->>'r_multiple' IS NOT NULL
+        ORDER BY event.pair_id, event.timeframe, event.candle_time, event.action, event.event_id)"""
+    stats = """COUNT(*) AS trades, AVG(CASE WHEN r > 0 THEN 1.0 ELSE 0.0 END) AS win_rate,
+               AVG(r) AS avg_r, COALESCE(SUM(outcome_pnl), 0) AS net_pnl"""
+
+    def shape(rows: object) -> list[dict[str, object]]:
+        return [{"label": row["label"], "trades": int(row["trades"]), "win_rate": round(float(row["win_rate"]) * 100, 1),
+                 "avg_r": round(float(row["avg_r"]), 3), "net_pnl": round(float(row["net_pnl"]), 2)} for row in rows]
+
+    by_timeframe = connection.execute(text(f"{trades} SELECT timeframe AS label, {stats} FROM trades GROUP BY timeframe ORDER BY timeframe")).mappings().all()
+    by_exit = connection.execute(text(f"{trades} SELECT COALESCE(features->>'exit_reason', 'unknown') AS label, {stats} FROM trades GROUP BY 1 ORDER BY 2 DESC")).mappings().all()
+    by_signal = connection.execute(text(f"""{trades}
+        SELECT component.key AS label, {stats}
+        FROM trades, LATERAL jsonb_each_text(trades.features->'components') AS component(key, value)
+        WHERE (component.value::numeric > 0 AND trades.action = 'open_long')
+           OR (component.value::numeric < 0 AND trades.action = 'open_short')
+        GROUP BY component.key ORDER BY 2 DESC""")).mappings().all()
+    return {"by_timeframe": shape(by_timeframe), "by_signal": shape(by_signal), "by_exit": shape(by_exit)}
+
 
 
 @app.get("/api/simulation/backtests")
@@ -459,8 +499,6 @@ def run_backtest(
     pip = 0.01 if body.symbol.endswith("JPY") else 0.0001
     cost = (body.spread_pips + body.slippage_pips) * pip
     usd = lambda price: usd_factor(body.symbol, price)
-    pnl = (exit_price - entry) * body.quantity * usd(exit_price)
-    pnl = (entry - exit_price) * body.quantity * usd(exit_price)
     position: str | None = None
     entry = 0.0
     entry_index = 0
@@ -477,7 +515,7 @@ def run_backtest(
         elif value is not None and position == "long" and value >= body.overbought:
             exit_index = min(index + 1, len(candles) - 1)
             exit_price = closes[exit_index] - cost / 2
-            pnl = (exit_price - entry) * body.quantity
+            pnl = (exit_price - entry) * body.quantity * usd(exit_price)
             equity += pnl
             trades.append({"side": "long", "entry_time": candles[entry_index]["candle_time"].isoformat(), "exit_time": candles[exit_index]["candle_time"].isoformat(), "entry_price": round(entry, 8), "exit_price": round(exit_price, 8), "pnl": round(pnl, 2)})
             position = None
@@ -488,18 +526,19 @@ def run_backtest(
         elif value is not None and position == "short" and value <= body.oversold:
             exit_index = min(index + 1, len(candles) - 1)
             exit_price = closes[exit_index] + cost / 2
-            pnl = (entry - exit_price) * body.quantity
+            pnl = (entry - exit_price) * body.quantity * usd(exit_price)
             equity += pnl
             trades.append({"side": "short", "entry_time": candles[entry_index]["candle_time"].isoformat(), "exit_time": candles[exit_index]["candle_time"].isoformat(), "entry_price": round(entry, 8), "exit_price": round(exit_price, 8), "pnl": round(pnl, 2)})
             position = None
         if position == "long":
-            equity + (closes[index] - entry) * body.quantity * usd(closes[index])
+            marked_equity = equity + (closes[index] - entry) * body.quantity * usd(closes[index])
         elif position == "short":
-            equity + (entry - closes[index]) * body.quantity * usd(closes[index])
+            marked_equity = equity + (entry - closes[index]) * body.quantity * usd(closes[index])
         else:
             marked_equity = equity
         peak = max(peak, marked_equity)
         max_drawdown = max(max_drawdown, peak - marked_equity)
+
     if position:
         exit_price = closes[-1] - cost / 2 if position == "long" else closes[-1] + cost / 2
         pnl = ((exit_price - entry) if position == "long" else (entry - exit_price)) * body.quantity * usd(exit_price)

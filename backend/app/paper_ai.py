@@ -205,7 +205,15 @@ def run_paper_ai(connection: Connection, pair_id: int, symbol: str, timeframe: s
         WHERE setting.enabled = TRUE ORDER BY account.account_id""")).scalars().all()
     if not accounts:
         return 0
-        
+    wanted = {int(value) for value in connection.execute(text(
+        """SELECT account.account_id FROM paper_accounts AS account
+           JOIN paper_ai_settings AS setting ON setting.user_id = account.user_id
+           WHERE setting.enabled AND :timeframe = ANY(string_to_array(setting.timeframes, ','))"""),
+        {"timeframe": timeframe}).scalars()}
+    accounts = [account for account in accounts if int(account) in wanted]
+    if not accounts:
+        return 0
+
     multipliers = load_multipliers(connection)
     features = _load_features(connection, pair_id, timeframe, candle_time, indicators.get("rsi14"),
         indicators.get("macd_histogram"))

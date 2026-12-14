@@ -297,7 +297,7 @@ def main() -> None:
     from app.database import get_engine
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--symbols", default="EUR/USD,GBP/USD,USD/JPY,AUD/USD")
+    parser.add_argument("--symbols", default="", help="comma-separated pairs; empty means every enabled pair")
     parser.add_argument("--timeframes", default="H1,H4")
     parser.add_argument("--max-bars", type=int, default=20000, help="newest N candles per series, to bound run time")
     parser.add_argument("--window", type=int, default=WINDOW, help="candles per indicator calculation")
@@ -308,6 +308,9 @@ def main() -> None:
     parser.add_argument("--final-test", action="store_true", help="evaluate the untouched test period (do this rarely)")
     args = parser.parse_args()
     symbols = [s.strip().upper() for s in args.symbols.split(",") if s.strip()]
+    if not symbols:
+        with get_engine().connect() as connection:
+            symbols = list(connection.execute(text("SELECT symbol FROM currency_pairs WHERE enabled = TRUE ORDER BY symbol")).scalars())
     timeframes = [t.strip().upper() for t in args.timeframes.split(",") if t.strip()]
 
     engine = get_engine()

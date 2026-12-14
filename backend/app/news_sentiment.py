@@ -14,12 +14,15 @@ import re
 from typing import Any
 
 CURRENCY_PATTERNS = {
-    "USD": r"(?<!australian )(?<!canadian )(?<!new zealand )\bdollar\b|\bgreenback\b|\bfed\b|\bfomc\b|"
+    "USD": r"(?<!australian )(?<!canadian )(?<!new zealand )(?<!aussie )(?<!kiwi )\bdollar\b|\bgreenback\b|\bfed\b|\bfomc\b|"
            r"\bfederal reserve\b|\bnonfarm\b|\bpayrolls\b|\btreasury yields?\b",
     "EUR": r"\beuro\b|\becb\b|\beurozone\b|\beuro zone\b|\beuropean central bank\b",
     "GBP": r"\bsterling\b|\bpound\b|\bboe\b|\bbank of england\b|\bgilts?\b",
     "JPY": r"\byen\b|\bboj\b|\bbank of japan\b",
     "AUD": r"\baustralian dollar\b|\baussie\b|\brba\b|\breserve bank of australia\b",
+    "CAD": r"\bcanadian dollar\b|\bloonie\b|\bboc\b|\bbank of canada\b",
+    "CHF": r"\bswiss franc\b|\bfranc\b|\bsnb\b|\bswiss national bank\b",
+    "NZD": r"\bnew zealand dollar\b|\bkiwi\b|\brbnz\b|\breserve bank of new zealand\b",
 }
 _COMPILED = {code: re.compile(pattern) for code, pattern in CURRENCY_PATTERNS.items()}
 

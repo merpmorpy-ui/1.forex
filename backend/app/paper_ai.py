@@ -15,6 +15,7 @@ from app.currency import usd_factor
 from app.volume_profile import profile_features
 from sqlalchemy import Connection, text
 from app.news_context import news_features
+from app.paper_funds import ensure_funds
 
 STRATEGY_VERSION = "scored-v3-news"
 HIGHER_TIMEFRAME = {"M1": "M15", "M5": "M15", "M15": "H1", "M30": "H4", "H1": "H4", "H4": "D1"}
@@ -35,6 +36,7 @@ def _config() -> dict[str, Any]:
         "stop_atr": number("PAPER_AI_STOP_ATR", "1.5"), "target_atr": number("PAPER_AI_TARGET_ATR", "2.25"),
         "max_open": int(number("PAPER_AI_MAX_OPEN", "3")), "max_bars": int(number("PAPER_AI_MAX_BARS", "48")),
         "spread_pips": number("PAPER_AI_SPREAD_PIPS", "1.0"), "quantity": number("PAPER_AI_QUANTITY", "1000"),
+        "min_balance": number("PAPER_AI_MIN_BALANCE", "100"),
     }
 
 
@@ -269,8 +271,12 @@ def run_paper_ai(connection: Connection, pair_id: int, symbol: str, timeframe: s
             text("""SELECT COUNT(*) FROM simulated_positions
                    WHERE account_id = :account_id AND closed_at IS NULL AND opened_by = 'ai'"""),
             {"account_id": account_id}).scalar()
+        # Only look at the money when the trade would otherwise go ahead. This is also where an automatic top-up happens.
+        funds = (ensure_funds(connection, account_id, config["min_balance"])
+                 if decision is not None and not features["news_blackout"] and int(open_count) < config["max_open"] else None)
         blocked = ("news_blackout" if features["news_blackout"] else
-            "max_open" if int(open_count) >= config["max_open"] else None)
+            "max_open" if int(open_count) >= config["max_open"] else
+            "no_funds" if funds is not None and not funds["ok"] else None)
         if decision is None or blocked:
             _event(connection, account_id, pair_id, timeframe, candle_time, "hold",
                    {**record, "blocked": blocked if decision else None})

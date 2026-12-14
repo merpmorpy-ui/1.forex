@@ -1,4 +1,5 @@
 import { useEffect, useState, type FormEvent } from 'react';
+import { CollapsibleList } from './ui';
 
 const apiBase = 'http://127.0.0.1:8000';
 const canEditRoles = ['admin', 'researcher'];
@@ -9,7 +10,9 @@ type Position = {
   unrealized_pnl: number; realized_pnl: number | null; opened_at: string; closed_at: string | null;
   opened_by: string | null; timeframe: string | null; stop_price: number | null; target_price: number | null; exit_reason: string | null;
 };
-type Account = { starting_balance: number; balance: number; equity: number; realized_pnl: number; unrealized_pnl: number };
+type AutoTopup = { enabled: boolean; below: number; to: number; limit: number; used: number };
+type Account = { starting_balance: number; deposited: number; balance: number; equity: number; realized_pnl: number; unrealized_pnl: number; net_result: number; min_balance: number; auto_topup: AutoTopup };
+type Deposit = { deposit_id: number; amount: number; reason: 'manual' | 'auto'; balance_before: number; created_at: string };
 type Decision = {
   event_id: number; symbol: string; timeframe: string; candle_time: string; action: string; strategy_version: string;
   score: number | null; decision: string | null; components: Record<string, number>; blocked: string | null;
@@ -55,6 +58,10 @@ export default function SimulatorPage({ session, refreshKey }: Props) {
   const [hideHolds, setHideHolds] = useState(true);
   const [performance, setPerformance] = useState<Performance>(emptyPerformance);
   const [backtests, setBacktests] = useState<Backtest[]>([]);
+  const [deposits, setDeposits] = useState<Deposit[]>([]);
+  const [pairSymbols, setPairSymbols] = useState<string[]>(['EUR/USD']);
+  const [addAmount, setAddAmount] = useState('1000');
+  const [topupForm, setTopupForm] = useState({ enabled: false, below: '1000', to: '10000', limit: '3' });
   const [backtestForm, setBacktestForm] = useState({ symbol: 'EUR/USD', timeframe: 'H1', oversold: '30', overbought: '70', quantity: '1000', spread_pips: '1', slippage_pips: '0.2', limit: '5000' });
   const canEdit = canEditRoles.includes(session.role);
 
@@ -73,14 +80,19 @@ export default function SimulatorPage({ session, refreshKey }: Props) {
     let active = true;
     const load = async () => {
       try {
-        const [accountData, backtestData, aiData, performanceData] = await Promise.all([
+        const [accountData, backtestData, aiData, performanceData, pairData] = await Promise.all([
           request('/api/simulation/account'), request('/api/simulation/backtests'),
-          request('/api/simulation/ai'), request('/api/simulation/ai/performance'),
+          request('/api/simulation/ai'), request('/api/simulation/ai/performance'), request('/api/market/pairs'),
         ]);
         const decisionData = await request(`/api/simulation/ai/decisions?limit=100&include_hold=${hideHolds ? 'false' : 'true'}`);
         if (!active) return;
-        const raw = accountData.account as Record<keyof Account, unknown>;
-        setAccount({ starting_balance: Number(raw.starting_balance), balance: Number(raw.balance), equity: Number(raw.equity), realized_pnl: Number(raw.realized_pnl), unrealized_pnl: Number(raw.unrealized_pnl) });
+        const raw = accountData.account as Account;
+        setAccount(raw);
+        setDeposits(accountData.deposits as Deposit[]);
+        setTopupForm((current) => (current.enabled === raw.auto_topup.enabled && Number(current.below) === raw.auto_topup.below && Number(current.to) === raw.auto_topup.to && Number(current.limit) === raw.auto_topup.limit)
+          ? current : { enabled: raw.auto_topup.enabled, below: String(raw.auto_topup.below), to: String(raw.auto_topup.to), limit: String(raw.auto_topup.limit) });
+        const symbols = (pairData.pairs as { symbol: string }[]).map((pair) => pair.symbol);
+        if (symbols.length) { setPairSymbols(symbols); setBacktestForm((current) => (symbols.includes(current.symbol) ? current : { ...current, symbol: symbols[0] })); }
         setPositions((accountData.positions as Record<string, unknown>[]).map((row) => ({
           ...(row as unknown as Position),
           quantity: Number(row.quantity), entry_price: Number(row.entry_price), mark_price: Number(row.mark_price),
@@ -111,6 +123,27 @@ export default function SimulatorPage({ session, refreshKey }: Props) {
     void updateAi({ timeframes: next });
   }
 
+  async function reload() {
+    const accountData = await request('/api/simulation/account');
+    setAccount(accountData.account as Account);
+    setDeposits(accountData.deposits as Deposit[]);
+  }
+  async function addFunds(amount: number) {
+    try {
+      await request('/api/simulation/deposit', 'POST', { amount });
+      await reload();
+      setStatus(`Added $${amount.toLocaleString()} to the paper account.`);
+    } catch (error) { setStatus(error instanceof Error ? error.message : 'Funds could not be added.'); }
+  }
+  async function saveTopup(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    try {
+      await request('/api/simulation/account/auto-topup', 'PUT', { enabled: topupForm.enabled, below: Number(topupForm.below), to: Number(topupForm.to), limit: Number(topupForm.limit) });
+      await reload();
+      setStatus('Automatic top-up settings saved.');
+    } catch (error) { setStatus(error instanceof Error ? error.message : 'Settings could not be saved.'); }
+  }
+
   async function submitBacktest(event: FormEvent<HTMLFormElement>) {
     event.preventDefault(); setStatus('Running historical backtest…');
     try {
@@ -124,9 +157,9 @@ export default function SimulatorPage({ session, refreshKey }: Props) {
   const closedPositions = positions.filter((position) => position.closed_at).slice(0, 20);
 
   const perfTable = (title: string, rows: PerfRow[], name: (label: string) => string) => (
-    <div className="sim-position-list" style={{ marginBottom: 16 }}>
+    <div style={{ marginBottom: 16 }}>
       <strong style={{ fontSize: 13 }}>{title}</strong>
-      {rows.length ? rows.map((row) => <article className="instruction-card" key={row.label}><div className="instruction-card-copy"><strong>{name(row.label)}</strong><span>{row.trades} closed trades · {row.win_rate}% wins · average {signed(row.avg_r)} R</span></div><div className="instruction-state"><span>{money(row.net_pnl)}</span></div></article>) : <div className="instruction-empty">No closed trades yet.</div>}
+      {rows.length ? <CollapsibleList className="sim-position-list" noun="rows" initial={6}>{rows.map((row) => <article className="instruction-card" key={row.label}><div className="instruction-card-copy"><strong>{name(row.label)}</strong><span>{row.trades} closed trades · {row.win_rate}% wins · average {signed(row.avg_r)} R</span></div><div className="instruction-state"><span>{money(row.net_pnl)}</span></div></article>)}</CollapsibleList> : <div className="instruction-empty">No closed trades yet.</div>}
     </div>
   );
 
@@ -145,13 +178,23 @@ export default function SimulatorPage({ session, refreshKey }: Props) {
       <div className="sim-learning-copy"><strong>Shared learning pool</strong><span>{ai.shared_learning.observations} closed trade outcomes · {ai.shared_learning.win_rate}% winning · net P&amp;L ${ai.shared_learning.net_pnl.toFixed(2)} across participating accounts</span><small>Signal weights adapt from closed trades. Weights learned from replayed history are only used if they pass a walk-forward check on data they never saw. Results are recorded for analysis and are not a prediction of future performance.</small></div>
     </section>
 
+    <section className="panel instruction-panel"><div className="panel-heading"><div><h2>Paper budget</h2><p>Simulated money only. If the balance runs low, add funds or let the account refill itself.</p></div></div>
+      {account && account.balance < account.min_balance && <p className="import-status" role="alert">The AI has stopped opening new trades: cash is ${account.balance.toFixed(2)}, below the ${account.min_balance.toFixed(0)} it needs. Add funds{account.auto_topup.enabled ? ', or raise the number of automatic top-ups' : ' or turn on automatic top-up'}.</p>}
+      <div className="sim-learning-copy"><strong>Net result {account ? money(account.net_result) : '—'}</strong><span>{account ? `Trading profit and loss only, after the $${(account.starting_balance + account.deposited).toLocaleString()} put in ($${account.starting_balance.toLocaleString()} starting + $${account.deposited.toLocaleString()} added). Top-ups never count as profit, so judge performance by this number, not by cash.` : ''}</span></div>
+      {canEdit && <><div className="sim-learning-copy"><strong>Add funds</strong><span>{[1000, 5000, 10000].map((amount) => <button key={amount} className="outline-action" style={{ marginRight: 8 }} onClick={() => void addFunds(amount)}>+${amount.toLocaleString()}</button>)}</span></div>
+      <form className="instruction-form" onSubmit={(event) => { event.preventDefault(); const amount = Number(addAmount); if (amount > 0) void addFunds(amount); }}><label>Custom amount ($)<input type="number" min="1" max="1000000" step="any" required value={addAmount} onChange={(event) => setAddAmount(event.target.value)}/></label><button className="login-submit" type="submit">Add funds →</button></form>
+      <form className="instruction-form" onSubmit={saveTopup}><label>Automatic top-up<select value={topupForm.enabled ? 'on' : 'off'} onChange={(event) => setTopupForm({ ...topupForm, enabled: event.target.value === 'on' })}><option value="off">Off</option><option value="on">On</option></select></label><label>When cash falls below ($)<input type="number" min="1" step="any" value={topupForm.below} onChange={(event) => setTopupForm({ ...topupForm, below: event.target.value })}/></label><label>Refill up to ($)<input type="number" min="1" step="any" value={topupForm.to} onChange={(event) => setTopupForm({ ...topupForm, to: event.target.value })}/></label><label>Most top-ups allowed<input type="number" min="0" max="100" value={topupForm.limit} onChange={(event) => setTopupForm({ ...topupForm, limit: event.target.value })}/></label><button className="login-submit" type="submit">Save top-up settings →</button></form>
+      {account && <p className="sim-learning-copy"><small>{account.auto_topup.used} of {account.auto_topup.limit} automatic top-ups used. The check runs when the AI is about to open a trade.</small></p>}</>}
+      <div className="sim-position-list">{deposits.length ? deposits.map((deposit) => <article className="instruction-card" key={deposit.deposit_id}><div className="instruction-card-copy"><strong>+${deposit.amount.toLocaleString()} {deposit.reason === 'auto' ? 'automatic top-up' : 'added by you'}</strong><span>Cash before: ${deposit.balance_before.toFixed(2)}</span><small>{when(deposit.created_at)}</small></div></article>) : <div className="instruction-empty">No funds have been added yet.</div>}</div>
+    </section>
+
     <section className="panel instruction-panel"><div className="panel-heading"><div><h2>Open positions</h2><p>Read-only. The AI opens and closes every position. P&L is in US dollars and excludes nothing but slippage.</p></div></div>
       <div className="sim-position-list">{openPositions.length ? openPositions.map((position) => <article className="instruction-card" key={position.position_id}><div className="instruction-card-copy"><strong>{position.symbol} · {position.side.toUpperCase()} · {position.timeframe ?? 'H1'} · {position.quantity.toLocaleString()} units</strong><span>Entry {price(position.entry_price)} · Mark {price(position.mark_price)} · Stop {price(position.stop_price)} · Target {price(position.target_price)}</span><small>Opened {when(position.opened_at)} · Unrealized P&L {money(position.unrealized_pnl)}</small></div></article>) : <div className="instruction-empty">No open positions.</div>}</div>
-      {closedPositions.length > 0 && <div className="sim-position-list" style={{ marginTop: 12 }}><strong style={{ fontSize: 13 }}>Recently closed</strong>{closedPositions.map((position) => <article className="instruction-card" key={position.position_id}><div className="instruction-card-copy"><strong>{position.symbol} · {position.side.toUpperCase()} · {position.timeframe ?? 'H1'}</strong><span>Entry {price(position.entry_price)} · Exit {price(position.mark_price)}{position.exit_reason ? ` · ${exitName[position.exit_reason] ?? position.exit_reason}` : ''}</span><small>Closed {position.closed_at ? when(position.closed_at) : '—'} · Realized P&L {money(position.realized_pnl ?? 0)}{position.opened_by === 'ai' ? '' : ' · opened manually (legacy)'}</small></div></article>)}</div>}
+      {closedPositions.length > 0 && <div style={{ marginTop: 12 }}><strong style={{ fontSize: 13 }}>Recently closed</strong><CollapsibleList className="sim-position-list" noun="closed positions" initial={5}>{closedPositions.map((position) => <article className="instruction-card" key={position.position_id}><div className="instruction-card-copy"><strong>{position.symbol} · {position.side.toUpperCase()} · {position.timeframe ?? 'H1'}</strong><span>Entry {price(position.entry_price)} · Exit {price(position.mark_price)}{position.exit_reason ? ` · ${exitName[position.exit_reason] ?? position.exit_reason}` : ''}</span><small>Closed {position.closed_at ? when(position.closed_at) : '—'} · Realized P&L {money(position.realized_pnl ?? 0)}{position.opened_by === 'ai' ? '' : ' · opened manually (legacy)'}</small></div></article>)}</CollapsibleList></div>}
     </section>
 
     <section className="panel instruction-panel"><div className="panel-heading"><div><h2>AI decisions</h2><p>Why the AI acted, or did not. Score is the sum of its signals; it needs a magnitude of at least the minimum to trade.</p></div><label style={{ fontSize: 13 }}><input type="checkbox" checked={hideHolds} onChange={() => setHideHolds(!hideHolds)}/> Hide holds</label></div>
-      <div className="sim-position-list">{decisions.length ? decisions.map((decision) => {
+      {decisions.length ? <CollapsibleList className="sim-position-list" noun="decisions" initial={8}>{decisions.map((decision) => {
         const look = actionLook[decision.action] ?? { text: decision.action, color: '#91a0b4' };
         const parts = Object.entries(decision.components).map(([name, value]) => `${signalName(name)} ${signed(value)}`).join(' · ');
         return <article className="instruction-card" key={decision.event_id}><div className="instruction-card-copy">
@@ -159,7 +202,7 @@ export default function SimulatorPage({ session, refreshKey }: Props) {
           <span>{decision.exit_reason ? `${exitName[decision.exit_reason] ?? decision.exit_reason} · ${decision.r_multiple == null ? '' : `${signed(decision.r_multiple)} R · `}${decision.pnl == null ? '' : money(decision.pnl)}` : `Score ${decision.score == null ? '—' : signed(decision.score)}${parts ? ` = ${parts}` : ''}`}</span>
           <small>{decision.regime ? `Regime ${decision.regime}` : ''}{decision.news_event ? ` · News event: ${decision.news_event}` : ''}{decision.news_bias != null ? ` · News bias ${signed(decision.news_bias)}` : ''}</small>
         </div></article>;
-      }) : <div className="instruction-empty">No decisions yet. Enable the AI and wait for a completed candle.</div>}</div>
+      })}</CollapsibleList> : <div className="instruction-empty">No decisions yet. Enable the AI and wait for a completed candle.</div>}
     </section>
 
     <section className="panel instruction-panel"><div className="panel-heading"><div><h2>Performance</h2><p>Closed trades only, each decision counted once even if several accounts took it. Average R is profit divided by the initial risk after costs.</p></div></div>
@@ -169,8 +212,8 @@ export default function SimulatorPage({ session, refreshKey }: Props) {
     </section>
 
     <section className="panel instruction-panel"><div className="panel-heading"><div><h2>Historical RSI backtest</h2><p>Long at RSI ≤ oversold, short at RSI ≥ overbought; exit at the opposite threshold. Uses next available close and modeled transaction costs.</p></div></div>
-      {canEdit && <form className="instruction-form" onSubmit={submitBacktest}><label>Pair<select value={backtestForm.symbol} onChange={(event) => setBacktestForm({ ...backtestForm, symbol: event.target.value })}>{['EUR/USD', 'GBP/USD', 'USD/JPY', 'AUD/USD'].map((pair) => <option key={pair}>{pair}</option>)}</select></label><label>Timeframe<select value={backtestForm.timeframe} onChange={(event) => setBacktestForm({ ...backtestForm, timeframe: event.target.value })}>{['M1', 'M5', 'M15', 'M30', 'H1', 'H4', 'D1', 'W1', 'MN1'].map((item) => <option key={item}>{item}</option>)}</select></label><label>Oversold RSI<input type="number" min="1" max="49" value={backtestForm.oversold} onChange={(event) => setBacktestForm({ ...backtestForm, oversold: event.target.value })}/></label><label>Overbought RSI<input type="number" min="51" max="99" value={backtestForm.overbought} onChange={(event) => setBacktestForm({ ...backtestForm, overbought: event.target.value })}/></label><label>Units<input type="number" min="0.01" max="1000000" step="any" value={backtestForm.quantity} onChange={(event) => setBacktestForm({ ...backtestForm, quantity: event.target.value })}/></label><label>Spread (pips)<input type="number" min="0" max="100" step="any" value={backtestForm.spread_pips} onChange={(event) => setBacktestForm({ ...backtestForm, spread_pips: event.target.value })}/></label><label>Slippage (pips)<input type="number" min="0" max="100" step="any" value={backtestForm.slippage_pips} onChange={(event) => setBacktestForm({ ...backtestForm, slippage_pips: event.target.value })}/></label><label>Max candles<input type="number" min="100" max="20000" step="100" value={backtestForm.limit} onChange={(event) => setBacktestForm({ ...backtestForm, limit: event.target.value })}/></label><button className="login-submit" type="submit">Run backtest →</button></form>}
-      <div className="sim-position-list">{backtests.length ? backtests.map((item) => <article className="instruction-card" key={item.backtest_id}><div className="instruction-card-copy"><strong>{item.symbol} · {item.timeframe} · RSI {item.parameters.oversold}/{item.parameters.overbought}</strong><span>{item.parameters.candles} candles · {item.results.trade_count} closed trades · {item.results.win_rate}% wins · Max drawdown ${item.results.max_drawdown.toFixed(2)}</span><small>Net P&L {money(item.results.net_pnl)} · {when(item.created_at)}</small></div></article>) : <div className="instruction-empty">No backtests saved yet. Import historical completed candles, then run a test.</div>}</div>
+      {canEdit && <form className="instruction-form" onSubmit={submitBacktest}><label>Pair<select value={backtestForm.symbol} onChange={(event) => setBacktestForm({ ...backtestForm, symbol: event.target.value })}>{pairSymbols.map((pair) => <option key={pair}>{pair}</option>)}</select></label><label>Timeframe<select value={backtestForm.timeframe} onChange={(event) => setBacktestForm({ ...backtestForm, timeframe: event.target.value })}>{['M1', 'M5', 'M15', 'M30', 'H1', 'H4', 'D1', 'W1', 'MN1'].map((item) => <option key={item}>{item}</option>)}</select></label><label>Oversold RSI<input type="number" min="1" max="49" value={backtestForm.oversold} onChange={(event) => setBacktestForm({ ...backtestForm, oversold: event.target.value })}/></label><label>Overbought RSI<input type="number" min="51" max="99" value={backtestForm.overbought} onChange={(event) => setBacktestForm({ ...backtestForm, overbought: event.target.value })}/></label><label>Units<input type="number" min="0.01" max="1000000" step="any" value={backtestForm.quantity} onChange={(event) => setBacktestForm({ ...backtestForm, quantity: event.target.value })}/></label><label>Spread (pips)<input type="number" min="0" max="100" step="any" value={backtestForm.spread_pips} onChange={(event) => setBacktestForm({ ...backtestForm, spread_pips: event.target.value })}/></label><label>Slippage (pips)<input type="number" min="0" max="100" step="any" value={backtestForm.slippage_pips} onChange={(event) => setBacktestForm({ ...backtestForm, slippage_pips: event.target.value })}/></label><label>Max candles<input type="number" min="100" max="20000" step="100" value={backtestForm.limit} onChange={(event) => setBacktestForm({ ...backtestForm, limit: event.target.value })}/></label><button className="login-submit" type="submit">Run backtest →</button></form>}
+      {backtests.length ? <CollapsibleList className="sim-position-list" noun="backtests" initial={5}>{backtests.map((item) => <article className="instruction-card" key={item.backtest_id}><div className="instruction-card-copy"><strong>{item.symbol} · {item.timeframe} · RSI {item.parameters.oversold}/{item.parameters.overbought}</strong><span>{item.parameters.candles} candles · {item.results.trade_count} closed trades · {item.results.win_rate}% wins · Max drawdown ${item.results.max_drawdown.toFixed(2)}</span><small>Net P&L {money(item.results.net_pnl)} · {when(item.created_at)}</small></div></article>)}</CollapsibleList> : <div className="instruction-empty">No backtests saved yet. Import historical completed candles, then run a test.</div>}
     </section>
   </section>;
 }

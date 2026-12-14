@@ -2,6 +2,7 @@ import csv
 import io
 import json
 import math
+import os
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Annotated, Literal
@@ -26,7 +27,19 @@ from app.security import (
 )
 from app.currency import usd_factor
 from app.paper_ai import STRATEGY_VERSION, _config as paper_ai_config
- 
+from app.news_context import news_features
+from app.paper_ai import WEIGHTS, _load_features, decide, score_setup
+from app.paper_ai_learning import ALL_KEY, MIN_SAMPLES, load_stats, multipliers_from_stats
+from app.volume_profile import profile_features
+from app.data_sources.forex.biquote import BiquoteApiError, BiquoteProvider
+from app.pair_catalog import BY_SYMBOL, CATALOG, split as split_symbol
+from app.paper_funds import account_cash, add_deposit
+from datetime import datetime, timedelta, timezone
+from app.news_context import news_features
+from app.paper_ai import WEIGHTS, _load_features, decide, score_setup
+from app.paper_ai_learning import ALL_KEY, MIN_SAMPLES, load_stats, multipliers_from_stats
+from app.volume_profile import profile_features
+
 
 app = FastAPI(title="FOREX-AI API", version="0.1.0")
 
@@ -79,6 +92,25 @@ class PaperAiUpdate(BaseModel):
     enabled: bool | None = None
     timeframes: list[Literal["M15", "M30", "H1", "H4", "D1"]] | None = Field(default=None, max_length=5)
 
+class EventCreate(BaseModel):
+    currency: str = Field(pattern=r"^[A-Z]{3}$")
+    name: str = Field(min_length=3, max_length=120)
+    scheduled_at: datetime
+    importance: Literal["low", "medium", "high"] = "high"
+
+class PairToggle(BaseModel):
+    enabled: bool
+
+
+class DepositRequest(BaseModel):
+    amount: float = Field(gt=0, le=1_000_000, allow_inf_nan=False)
+
+
+class AutoTopupRequest(BaseModel):
+    enabled: bool
+    below: float = Field(gt=0, le=1_000_000, allow_inf_nan=False)
+    to: float = Field(gt=0, le=1_000_000, allow_inf_nan=False)
+    limit: int = Field(ge=0, le=100)
 
 class BacktestRequest(BaseModel):
     symbol: str = Field(pattern=r"^[A-Z]{3}/[A-Z]{3}$")
@@ -293,6 +325,121 @@ def analysis_regimes(
     ).mappings()
     return {"regimes": [dict(row) for row in rows]}
 
+@app.get("/api/analysis/assessments")
+def get_assessments(
+    _: Annotated[dict[str, object], Depends(get_current_user)],
+    connection: Annotated[Connection, Depends(get_db)],
+) -> dict[str, object]:
+    """The AI's current view of every pair and timeframe, built with the same code the paper trader uses.
+    Nothing is traded or stored here."""
+    config = paper_ai_config()
+    stats = load_stats(connection)
+    multipliers = multipliers_from_stats(stats)
+    pairs = connection.execute(text("SELECT pair_id, symbol FROM currency_pairs WHERE enabled = TRUE ORDER BY symbol")).mappings().all()
+    assessments: list[dict[str, object]] = []
+    for pair in pairs:
+        for timeframe in config["timeframes"]:
+            rows = connection.execute(text("""SELECT candle.candle_time, candle.open, candle.high, candle.low, candle.close
+                FROM market_data AS candle
+                WHERE candle.pair_id = :pair_id AND candle.timeframe = :timeframe AND candle.is_final = TRUE
+                  AND candle.source_id = (
+                      SELECT candidate.source_id FROM market_data AS candidate
+                      WHERE candidate.pair_id = :pair_id AND candidate.timeframe = :timeframe AND candidate.is_final = TRUE
+                      GROUP BY candidate.source_id ORDER BY MAX(candidate.candle_time) DESC, candidate.source_id DESC LIMIT 1)
+                ORDER BY candle.candle_time DESC LIMIT 300"""),
+                {"pair_id": pair["pair_id"], "timeframe": timeframe}).mappings().all()
+            if len(rows) < 35:
+                continue
+            series = [{"time": int(row["candle_time"].timestamp()), "open": float(row["open"]), "high": float(row["high"]),
+                       "low": float(row["low"]), "close": float(row["close"])} for row in reversed(rows)]
+            latest = calculate_indicators(series)["latest"]
+            candle_time = rows[0]["candle_time"]
+            features = _load_features(connection, int(pair["pair_id"]), timeframe, candle_time, latest["rsi14"], latest["macd_histogram"])
+            features.update(profile_features(series))
+            features.update(news_features(connection, pair["symbol"], candle_time, timeframe))
+            result = score_setup(features, WEIGHTS, multipliers)
+            assessments.append({
+                "symbol": pair["symbol"], "timeframe": timeframe, "candle_time": candle_time, "close": series[-1]["close"],
+                "score": result["score"], "decision": decide(result["score"], config["min_score"]),
+                "min_score": config["min_score"], "components": result["components"], "multipliers": result["multipliers"],
+                "regime": features["regime"], "regime_shift": features["regime_shift"], "higher_regime": features["higher_regime"],
+                "higher_timeframe": features["higher_timeframe"], "patterns": features["patterns"], "rsi14": features["rsi14"],
+                "vp": features["vp"], "vp_position": features["vp_position"], "news_bias": features["news_bias"],
+                "news_items": features["news_items"], "news_blackout": features["news_blackout"], "news_event": features["news_event"],
+            })
+    learned = sorted(
+        ({"key": key, "multiplier": value, "samples": int(stats[key][0]), "avg_r": round(stats[key][1] / stats[key][0], 3)}
+         for key, value in multipliers.items()), key=lambda item: abs(float(item["multiplier"]) - 1), reverse=True)[:25]
+    tracking = sorted(({"key": key, "samples": int(values[0])} for key, values in stats.items()
+                       if key != ALL_KEY and key not in multipliers), key=lambda item: item["samples"], reverse=True)[:10]
+    runs = connection.execute(text("""SELECT run_id, created_at, accepted, saved, validation->'gate' AS gate, test IS NOT NULL AS has_test
+        FROM paper_ai_replay_runs ORDER BY run_id DESC LIMIT 5""")).mappings().all()
+    return {"assessments": assessments, "strategy_version": STRATEGY_VERSION, "min_samples": MIN_SAMPLES,
+            "closed_trades_learned": int(stats.get(ALL_KEY, [0])[0]), "learned": learned, "tracking": tracking,
+            "replay_runs": [dict(row) for row in runs]}
+
+
+@app.get("/api/news/overview")
+def news_overview(
+    current_user: Annotated[dict[str, object], Depends(get_current_user)],
+    connection: Annotated[Connection, Depends(get_db)],
+) -> dict[str, object]:
+    now = datetime.now(timezone.utc)
+    symbols = connection.execute(text("SELECT symbol FROM currency_pairs WHERE enabled = TRUE ORDER BY symbol")).scalars().all()
+    # news_features treats candle_time + timeframe as "the moment the candle closed", so this asks "as of now".
+    pair_news = [{"symbol": symbol, **news_features(connection, symbol, now - timedelta(hours=1), "H1")} for symbol in symbols]
+    status = connection.execute(text("""SELECT COUNT(*) FILTER (WHERE published_at > now() - interval '24 hours') AS last_24h,
+        MAX(published_at) AS newest, COUNT(*) FILTER (WHERE scored_at IS NULL) AS unscored FROM economic_news""")).mappings().one()
+    headlines = connection.execute(text("""SELECT news.news_id, news.headline, news.url, news.category, news.published_at,
+            COALESCE(json_agg(json_build_object('currency', score.currency, 'sentiment', score.sentiment))
+                     FILTER (WHERE score.analysis_id IS NOT NULL), '[]'::json) AS scores
+        FROM economic_news AS news LEFT JOIN news_analysis AS score ON score.news_id = news.news_id
+        GROUP BY news.news_id ORDER BY news.published_at DESC LIMIT 60""")).mappings().all()
+    events = connection.execute(text("""SELECT event_id, currency, event_type, scheduled_at, importance, source
+        FROM economic_events WHERE scheduled_at >= now() - interval '1 day' ORDER BY scheduled_at LIMIT 40""")).mappings().all()
+    blocked = connection.execute(text("""SELECT pair.symbol, event.timeframe, event.candle_time,
+            event.features->>'news_event' AS news_event, event.features->>'decision' AS decision
+        FROM shared_ai_trade_events AS event
+        JOIN currency_pairs AS pair ON pair.pair_id = event.pair_id
+        JOIN paper_accounts AS account ON account.account_id = event.account_id
+        WHERE account.user_id = :user_id AND event.features->>'blocked' = 'news_blackout'
+        ORDER BY event.candle_time DESC LIMIT 15"""), {"user_id": int(current_user["user_id"])}).mappings().all()
+    return {"pairs": pair_news, "status": {"articles_24h": int(status["last_24h"]), "newest": status["newest"], "unscored": int(status["unscored"])},
+            "headlines": [dict(row) for row in headlines], "events": [dict(row) for row in events], "blocked": [dict(row) for row in blocked]}
+
+
+@app.post("/api/news/events", status_code=201)
+def create_news_event(
+    body: EventCreate,
+    _: Annotated[dict[str, object], Depends(require_data_editor)],
+    connection: Annotated[Connection, Depends(get_db)],
+) -> dict[str, object]:
+    if body.scheduled_at.tzinfo is None:
+        raise HTTPException(status_code=422, detail="scheduled_at must include a time zone.")
+    when = body.scheduled_at.astimezone(timezone.utc)
+    row = connection.execute(text("""INSERT INTO economic_events (currency, event_type, scheduled_at, importance, source, external_key)
+        VALUES (:currency, :name, :at, :importance, 'manual', :key)
+        ON CONFLICT (source, external_key) DO UPDATE SET importance = EXCLUDED.importance
+        RETURNING event_id, currency, event_type, scheduled_at, importance, source"""),
+        {"currency": body.currency, "name": body.name.strip(), "at": when, "importance": body.importance,
+         "key": f"manual:{body.currency}:{body.name.strip()}:{when.isoformat()}"}).mappings().one()
+    connection.commit()
+    return dict(row)
+
+
+@app.delete("/api/news/events/{event_id}")
+def delete_news_event(
+    event_id: int,
+    _: Annotated[dict[str, object], Depends(require_data_editor)],
+    connection: Annotated[Connection, Depends(get_db)],
+) -> dict[str, int]:
+    deleted = connection.execute(text("DELETE FROM economic_events WHERE event_id = :id AND source = 'manual' RETURNING event_id"),
+                                 {"id": event_id}).scalar_one_or_none()
+    if deleted is None:
+        raise HTTPException(status_code=404, detail="Only manually added events can be deleted.")
+    connection.commit()
+    return {"deleted": int(deleted)}
+
 
 @app.post("/api/instructions", status_code=201)
 def create_instruction(
@@ -366,9 +513,30 @@ def get_paper_account(
             WHERE position.account_id = :account_id ORDER BY position.opened_at DESC LIMIT 200"""), {"account_id": account["account_id"]}).mappings()
 
     positions = [paper_position_payload(row) for row in rows]
-    realized = sum(float(item["realized_pnl"] or 0) for item in positions)
     unrealized = sum(float(item["unrealized_pnl"] or 0) for item in positions if item["closed_at"] is None)
-    return {"account": {**dict(account), "starting_balance": float(account["starting_balance"]), "balance": round(float(account["starting_balance"]) + realized, 2), "equity": round(float(account["starting_balance"]) + realized + unrealized, 2), "realized_pnl": round(realized, 2), "unrealized_pnl": round(unrealized, 2)}, "positions": positions}
+    account_id = int(account["account_id"])
+    cash = account_cash(connection, account_id)  # counts every closed position, not just the 200 shown
+    equity = round(cash["balance"] + unrealized, 2)
+    topup = connection.execute(text("""SELECT auto_topup_enabled AS enabled, auto_topup_below AS below,
+            auto_topup_to AS target, auto_topup_limit AS max_uses,
+            (SELECT COUNT(*) FROM paper_account_deposits WHERE account_id = paper_accounts.account_id AND reason = 'auto') AS used
+        FROM paper_accounts WHERE account_id = :account_id"""), {"account_id": account_id}).mappings().one()
+    deposits = connection.execute(text("""SELECT deposit_id, amount, reason, balance_before, created_at
+        FROM paper_account_deposits WHERE account_id = :account_id ORDER BY created_at DESC, deposit_id DESC LIMIT 10"""),
+        {"account_id": account_id}).mappings().all()
+    return {
+        "account": {
+            "account_id": account_id, "created_at": account["created_at"], "starting_balance": cash["starting"],
+            "deposited": cash["deposits"], "balance": cash["balance"], "equity": equity,
+            "realized_pnl": cash["realized"], "unrealized_pnl": round(unrealized, 2),
+            "net_result": round(equity - cash["starting"] - cash["deposits"], 2),
+            "min_balance": paper_ai_config()["min_balance"],
+            "auto_topup": {"enabled": bool(topup["enabled"]), "below": float(topup["below"]), "to": float(topup["target"]),
+                           "limit": int(topup["max_uses"]), "used": int(topup["used"])},
+        },
+        "positions": positions,
+        "deposits": [{**dict(row), "amount": float(row["amount"]), "balance_before": float(row["balance_before"])} for row in deposits],
+    }
 
 def ai_decision_payload(row: object) -> dict[str, object]:
     data = dict(row)
@@ -812,3 +980,117 @@ async def import_market_csv(
 def database_health(connection: Annotated[Connection, Depends(get_db)]) -> dict[str, str]:
     connection.execute(text("SELECT 1"))
     return {"status": "ok", "database": "connected"}
+
+@app.get("/api/system/sources")
+def system_sources(
+    _: Annotated[dict[str, object], Depends(get_current_user)],
+    connection: Annotated[Connection, Depends(get_db)],
+) -> dict[str, object]:
+    def configured(*names: str) -> bool:
+        for name in names:
+            value = os.getenv(name, "").strip()
+            if value and not value.lower().startswith(("add-your", "replace-with")):
+                return True
+        return False
+
+    sources = connection.execute(text("""SELECT source.source_name, source.source_type, source.enabled,
+            COUNT(candle.candle_time) AS candles, MAX(candle.candle_time) AS newest,
+            COALESCE(array_remove(array_agg(DISTINCT candle.timeframe), NULL), ARRAY[]::text[]) AS timeframes
+        FROM data_sources AS source
+        LEFT JOIN market_data AS candle ON candle.source_id = source.source_id AND candle.is_final = TRUE
+        GROUP BY source.source_id ORDER BY source.source_name""")).mappings().all()
+    return {
+        "sources": [dict(row) for row in sources],
+        "keys": [
+            {"name": "OANDA practice account", "configured": configured("OANDA_TOKEN", "OANDA_PRACTICE_TOKEN") and configured("OANDA_ACCOUNT_ID", "OANDA_PRACTICE_ACCOUNT_ID"),
+             "enables": "Live and recent candles. Candles only: no orders are ever sent.", "variables": "OANDA_TOKEN, OANDA_ACCOUNT_ID"},
+            {"name": "Finnhub", "configured": configured("FINNHUB_API_KEY"), "enables": "Forex news headlines for the news lean.", "variables": "FINNHUB_API_KEY"},
+            {"name": "FRED", "configured": configured("FRED_API_KEY"), "enables": "Dates of US data releases for the news blackout.", "variables": "FRED_API_KEY"},
+        ],
+        "paper_ai": paper_ai_config(),
+        "news": {
+            "scorer": os.getenv("NEWS_SCORER", "vader"), "poll_seconds": int(float(os.getenv("NEWS_POLL_SECONDS", "300"))),
+            "half_life_hours": float(os.getenv("NEWS_HALF_LIFE_HOURS", "6")), "blackout_importance": os.getenv("NEWS_BLACKOUT_IMPORTANCE", "high"),
+            "blackout_before_minutes": float(os.getenv("NEWS_BLACKOUT_BEFORE_MINUTES", "30")),
+            "blackout_after_minutes": float(os.getenv("NEWS_BLACKOUT_AFTER_MINUTES", "30")),
+        },
+    }
+
+
+@app.post("/api/simulation/deposit", status_code=201)
+def deposit_paper_funds(
+    body: DepositRequest,
+    current_user: Annotated[dict[str, object], Depends(require_data_editor)],
+    connection: Annotated[Connection, Depends(get_db)],
+) -> dict[str, float]:
+    user_id = int(current_user["user_id"])
+    connection.execute(text("INSERT INTO paper_accounts (user_id) VALUES (:user_id) ON CONFLICT (user_id) DO NOTHING"), {"user_id": user_id})
+    account_id = connection.execute(text("SELECT account_id FROM paper_accounts WHERE user_id = :user_id"), {"user_id": user_id}).scalar_one()
+    balance = add_deposit(connection, int(account_id), body.amount, "manual")
+    connection.commit()
+    return {"balance": balance}
+
+
+@app.put("/api/simulation/account/auto-topup")
+def set_auto_topup(
+    body: AutoTopupRequest,
+    current_user: Annotated[dict[str, object], Depends(require_data_editor)],
+    connection: Annotated[Connection, Depends(get_db)],
+) -> dict[str, object]:
+    minimum = float(paper_ai_config()["min_balance"])
+    if body.to <= body.below:
+        raise HTTPException(status_code=422, detail="The refill amount must be higher than the level that triggers it.")
+    if body.to < minimum:
+        raise HTTPException(status_code=422, detail=f"The refill amount must be at least ${minimum:.0f}, the balance the AI needs to trade.")
+    user_id = int(current_user["user_id"])
+    connection.execute(text("INSERT INTO paper_accounts (user_id) VALUES (:user_id) ON CONFLICT (user_id) DO NOTHING"), {"user_id": user_id})
+    connection.execute(text("""UPDATE paper_accounts SET auto_topup_enabled = :enabled, auto_topup_below = :below,
+            auto_topup_to = :target, auto_topup_limit = :max_uses WHERE user_id = :user_id"""),
+        {"enabled": body.enabled, "below": body.below, "target": body.to, "max_uses": body.limit, "user_id": user_id})
+    connection.commit()
+    return {"enabled": body.enabled, "below": body.below, "to": body.to, "limit": body.limit}
+
+
+@app.get("/api/market/catalog")
+def market_catalog(
+    _: Annotated[dict[str, object], Depends(get_current_user)],
+    connection: Annotated[Connection, Depends(get_db)],
+) -> dict[str, object]:
+    state = {row["symbol"]: bool(row["enabled"]) for row in connection.execute(text("SELECT symbol, enabled FROM currency_pairs")).mappings()}
+    return {
+        "pairs": [{**item, "added": item["symbol"] in state, "enabled": state.get(item["symbol"], False)} for item in CATALOG],
+        "other_enabled": sorted(symbol for symbol, enabled in state.items() if enabled and symbol not in BY_SYMBOL),
+    }
+
+
+@app.put("/api/market/catalog/{instrument}")
+def set_catalog_pair(
+    instrument: str,
+    body: PairToggle,
+    _: Annotated[dict[str, object], Depends(require_admin)],
+    connection: Annotated[Connection, Depends(get_db)],
+) -> dict[str, object]:
+    symbol = instrument.replace("_", "/").upper()
+    if symbol not in BY_SYMBOL:
+        raise HTTPException(status_code=404, detail="That pair is not in the supported list.")
+    if body.enabled:
+        try:  # only enable a pair the data provider can actually supply
+            with BiquoteProvider() as provider:
+                provider.fetch_candles(symbol, "H1", 2)
+        except BiquoteApiError as exc:
+            raise HTTPException(status_code=422, detail=f"{symbol} cannot be added right now: {exc}") from exc
+        base, quote = split_symbol(symbol)
+        connection.execute(text("""INSERT INTO currency_pairs (symbol, base_currency, quote_currency, enabled)
+            VALUES (:symbol, :base, :quote, TRUE) ON CONFLICT (symbol) DO UPDATE SET enabled = TRUE"""),
+            {"symbol": symbol, "base": base, "quote": quote})
+    else:
+        open_positions = connection.execute(text("SELECT COUNT(*) FROM simulated_positions WHERE symbol = :symbol AND closed_at IS NULL"), {"symbol": symbol}).scalar_one()
+        if int(open_positions):
+            raise HTTPException(status_code=409, detail=f"{symbol} has open paper positions. Let them close first.")
+        others = connection.execute(text("SELECT COUNT(*) FROM currency_pairs WHERE enabled = TRUE AND symbol <> :symbol"), {"symbol": symbol}).scalar_one()
+        if not int(others):
+            raise HTTPException(status_code=409, detail="Keep at least one pair watched.")
+        connection.execute(text("UPDATE currency_pairs SET enabled = FALSE WHERE symbol = :symbol"), {"symbol": symbol})
+    connection.commit()
+    return {"symbol": symbol, "enabled": body.enabled}
+

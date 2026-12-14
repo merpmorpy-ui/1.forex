@@ -2,6 +2,10 @@ import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'r
 import { Activity, ArrowDownRight, ArrowUpRight, Bell, BookOpen, ChartNoAxesCombined, ChevronDown, CircleHelp, Clock3, LayoutDashboard, LogOut, Newspaper, Settings2, ShieldCheck, SlidersHorizontal, Sparkles, WalletCards } from 'lucide-react';
 import { createChart, ColorType, CrosshairMode, CandlestickSeries, LineSeries, TickMarkType, type Time, type UTCTimestamp, type IChartApi, type ISeriesApi } from 'lightweight-charts';
 import SimulatorPage from './SimulatorPage';
+import AiAnalysisPage from './AiAnalysisPage';
+import EconomicNewsPage from './EconomicNewsPage';
+import SettingsPage from './SettingsPage';
+import HelpPage from './HelpPage';
 type AuthSession = { access_token: string; token_type: string; username: string; role: 'admin' | 'researcher' | 'viewer' };
 const apiBase = 'http://127.0.0.1:8000';
 const sessionKey = 'forex-ai-session';
@@ -117,6 +121,7 @@ function App() {
   const [analysisStatus, setAnalysisStatus] = useState<AnalysisStatus>({ status: 'not_started' });
   const [activityEntries, setActivityEntries] = useState<ActivityEntry[]>([]);
   const [activityStatus, setActivityStatus] = useState('Loading recent analysis…');
+  const [showNonMatching, setShowNonMatching] = useState(false);
   const [marketPatterns, setMarketPatterns] = useState<MarketPattern[]>([]);
   const [marketRegimes, setMarketRegimes] = useState<MarketRegime[]>([]);
   const [structureStatus, setStructureStatus] = useState('Loading market structure…');
@@ -171,7 +176,7 @@ function App() {
       try {
         const headers = { Authorization: `Bearer ${session.access_token}` };
         const [patternResponse, regimeResponse] = await Promise.all([
-          fetch(`${apiBase}/api/analysis/patterns?limit=50`, { headers }),
+          fetch(`${apiBase}/api/analysis/patterns?limit=200`, { headers }),
           fetch(`${apiBase}/api/analysis/regimes`, { headers }),
         ]);
         const [patternData, regimeData] = await Promise.all([patternResponse.json(), regimeResponse.json()]);
@@ -331,6 +336,8 @@ function App() {
 
   
 
+  const visibleActivity = activityEntries.filter((entry) => showNonMatching || entry.output.matched || entry.execution_status === 'failed');
+
   if (!session) return <LoginScreen onLogin={signIn} />;
 
   return (
@@ -340,14 +347,52 @@ function App() {
         <div className="workspace"><span className="workspace-dot" /> Research workspace <ChevronDown size={14} /></div>
         <div className="nav-label">WORKSPACE</div>
         <nav>{nav.map(({ label, icon: Icon }) => <button className={`nav-item ${active === label ? 'selected' : ''}`} key={label} onClick={() => setActive(label)}><Icon size={17} /><span>{label}</span>{label === 'AI instructions' && <span className="nav-count">{instructions.length}</span>}</button>)}</nav>
-        <div className="sidebar-bottom"><div className="nav-label">SYSTEM</div><div className="system-card"><div className="system-title"><span className="live-dot" /> System status <span className="operational">Ready</span></div><p>Background analysis is standing by.</p></div><button className="nav-item"><Settings2 size={17} /><span>Settings</span></button><button className="nav-item"><CircleHelp size={17} /><span>Help & documentation</span></button></div>
+        <div className="sidebar-bottom"><div className="nav-label">SYSTEM</div><div className="system-card"><div className="system-title"><span className="live-dot" /> System status <span className="operational">Ready</span></div><p>Background analysis is standing by.</p></div><button className={`nav-item ${active === 'Settings' ? 'selected' : ''}`} onClick={() => setActive('Settings')}><Settings2 size={17} /><span>Settings</span></button><button className={`nav-item ${active === 'Help' ? 'selected' : ''}`} onClick={() => setActive('Help')}><CircleHelp size={17} /><span>Help & documentation</span></button></div>
         <div className="profile"><div className="avatar">{session.username.slice(0, 1).toUpperCase()}</div><div><strong>{session.username}</strong><small>{session.role}</small></div><button className="profile-logout" title="Sign out" onClick={signOut}><LogOut size={15}/></button></div>
       </aside>
 
       <main className="main-content">
-        <header className="topbar"><div className="breadcrumbs">Workspace <span>/</span> <strong>{active}</strong></div><div className="topbar-right"><div className="market-open"><span className="live-dot" /> Market open</div><button className="icon-button" aria-label="Notifications"><Bell size={17} /><i /></button><div className="top-divider"/><div className="date-label"><Clock3 size={15}/> Tuesday, 4 Dec</div></div></header>
+        <header className="topbar"><div className="breadcrumbs">Workspace <span>/</span> <strong>{active}</strong></div><div className="topbar-right"><div className="market-open"><span className="live-dot" /> Market open</div><button className="icon-button" aria-label="Notifications"><Bell size={17} /><i /></button><div className="top-divider"/><div className="date-label"><Clock3 size={15}/> {new Date().toLocaleDateString([], { weekday: 'long', day: 'numeric', month: 'short' })}</div></div></header>
         <div className="page-content">
           {active === 'Trading simulator' ? <SimulatorPage session={session} refreshKey={marketRefresh} />
+           : active === 'AI analysis' ? <AiAnalysisPage session={session} refreshKey={marketRefresh} />
+           : active === 'Economic news' ? <EconomicNewsPage session={session} refreshKey={marketRefresh} />
+           : active === 'Settings' ? <SettingsPage session={session} refreshKey={marketRefresh} onImportCsv={() => setActive('Overview')} />
+           : active === 'Help' ? <HelpPage />
+           : active === 'Market analysis' ? <section className="instruction-page">
+           
+            <section className="welcome-row"><div><div className="eyebrow"><span className="eyebrow-line"/> TECHNICAL RESEARCH</div><h1>Market analysis<span className="title-dot">.</span></h1><p className="subtitle">One pair in depth: chart, indicators, candle patterns and the trend on every timeframe.</p></div></section>
+            <section className="panel candle-panel">
+              <div className="panel-heading"><div><h2>{selectedPair || 'Choose a pair'} · {timeframe}</h2><p>{chartStatus}</p></div><div className="chart-controls"><label htmlFor="analysis-pair">Pair</label><select id="analysis-pair" className="timeframe-picker" value={selectedPair} onChange={(event) => setSelectedPair(event.target.value)} disabled={!pairs.length}>{pairs.map((pair) => <option key={pair.symbol} value={pair.symbol}>{pair.symbol}</option>)}</select><label htmlFor="analysis-timeframe">Timeframe</label><select id="analysis-timeframe" className="timeframe-picker" value={timeframe} onChange={(event) => setTimeframe(event.target.value)}>{['M1', 'M15', 'M30', 'H1', 'H4', 'D1'].map((item) => <option key={item}>{item}</option>)}</select></div></div>
+              {candles.length ? <CandlestickChart candles={candles} indicators={indicators} resetKey={`${selectedPair}-${timeframe}`} /> : <div className="candle-empty"><Activity size={20}/><strong>No candles to display</strong><span>{chartStatus}</span></div>}
+              <section className="indicator-panel" aria-label="Core technical indicators">
+                <div className="indicator-heading"><strong>Core technical indicators</strong><span>Calculated from completed {timeframe} candles</span></div>
+                <div className="indicator-grid">
+                  <IndicatorValue label="SMA · 20" value={formatIndicator(indicators?.latest.sma20, 5, (indicatorCandleCount ?? 0) >= 20)}/>
+                  <IndicatorValue label="SMA · 50" value={formatIndicator(indicators?.latest.sma50, 5, (indicatorCandleCount ?? 0) >= 50)}/>
+                  <IndicatorValue label="EMA · 12" value={formatIndicator(indicators?.latest.ema12, 5, (indicatorCandleCount ?? 0) >= 12)}/>
+                  <IndicatorValue label="EMA · 26" value={formatIndicator(indicators?.latest.ema26, 5, (indicatorCandleCount ?? 0) >= 26)}/>
+                  <IndicatorValue label="RSI · 14" value={formatIndicator(indicators?.latest.rsi14, 2, (indicatorCandleCount ?? 0) >= 15)}/>
+                  <IndicatorValue label="MACD · 12/26/9" value={formatIndicator(indicators?.latest.macd, 6, (indicatorCandleCount ?? 0) >= 26)} detail={`Signal ${formatIndicator(indicators?.latest.macd_signal, 6, (indicatorCandleCount ?? 0) >= 34)} · Hist ${formatIndicator(indicators?.latest.macd_histogram, 6, (indicatorCandleCount ?? 0) >= 34)}`}/>
+                  <IndicatorValue label="ATR · 14" value={formatIndicator(indicators?.latest.atr14, 5, (indicatorCandleCount ?? 0) >= 14)}/>
+                </div>
+              </section>
+            </section>
+            <div className="market-structure-grid">
+              <section className="panel structure-panel"><div className="panel-heading"><div><h2>Trend on every timeframe</h2><p>{(() => {
+                const known = marketRegimes.filter((regime) => regime.symbol === selectedPair && regime.regime_type !== 'insufficient_data');
+                const up = known.filter((regime) => regime.regime_type === 'uptrend').length;
+                const down = known.filter((regime) => regime.regime_type === 'downtrend').length;
+                if (!known.length) return 'No regime stored for this pair yet.';
+                return up === known.length ? 'All timeframes are in an uptrend.' : down === known.length ? 'All timeframes are in a downtrend.' : `Mixed: ${up} up, ${down} down, ${known.length - up - down} ranging.`;
+              })()}</p></div></div>
+                {marketRegimes.some((regime) => regime.symbol === selectedPair) ? <div className="structure-list">{[...marketRegimes].filter((regime) => regime.symbol === selectedPair).sort((a, b) => ['M1', 'M5', 'M15', 'M30', 'H1', 'H4', 'D1'].indexOf(a.timeframe) - ['M1', 'M5', 'M15', 'M30', 'H1', 'H4', 'D1'].indexOf(b.timeframe)).map((regime) => <article className="structure-entry" key={regime.regime_id}><span className={`regime-badge ${regime.regime_type}`}>{regime.regime_type === 'insufficient_data' ? 'collecting history' : regime.regime_type}</span><div><strong>{regime.timeframe}</strong><span>{formatLocalTime(regime.candle_time)}{typeof regime.details.ema_distance_atr === 'number' ? ` · EMA gap ${regime.details.ema_distance_atr.toFixed(2)} ATR` : ''}</span><RegimeShiftBadge regime={regime}/></div><small>{regime.regime_type === 'insufficient_data' ? 'Need 26 candles' : `${(regime.confidence * 100).toFixed(0)}% rule score`}</small></article>)}</div> : <div className="structure-empty">{structureStatus}</div>}
+              </section>
+              <section className="panel structure-panel"><div className="panel-heading"><div><h2>Candle patterns</h2><p>{selectedPair} · {timeframe} · newest first</p></div></div>
+                {marketPatterns.some((pattern) => pattern.symbol === selectedPair && pattern.timeframe === timeframe) ? <div className="structure-list">{marketPatterns.filter((pattern) => pattern.symbol === selectedPair && pattern.timeframe === timeframe).map((pattern) => <article className="structure-entry" key={pattern.pattern_id}><span className={`direction-badge ${pattern.direction}`}>{pattern.direction}</span><div><strong>{pattern.pattern_type.replaceAll('_', ' ')}</strong><span>{formatLocalTime(pattern.candle_time)}</span><TrendContextBadge pattern={pattern}/></div><small>{(pattern.confidence * 100).toFixed(0)}% rule score</small></article>)}</div> : <div className="structure-empty">No patterns found for this pair and timeframe in the latest results.</div>}
+              </section>
+            </div>
+          </section>
            : active === 'AI instructions' ? <section className="instruction-page">
             <section className="welcome-row"><div><div className="eyebrow"><span className="eyebrow-line"/> RULE BASED RESEARCH</div><h1>AI instructions<span className="title-dot">.</span></h1><p className="subtitle">Create simple indicator conditions for future analysis.</p></div></section>
             <section className="panel instruction-panel"><div className="panel-heading"><div><h2>Instruction repository</h2><p>Instructions are stored disabled and do not place trades.</p></div><span className="instruction-count">{instructions.length} saved</span></div>
@@ -392,10 +437,7 @@ function App() {
             <div className="chart-attribution"><span>Drag to pan · scroll to zoom · crosshair for candle values</span><a href="https://www.tradingview.com/" target="_blank" rel="noreferrer">Charting by TradingView</a></div>
           </section>
 
-          <div className="lower-grid"><section className="panel activity-panel"><div className="panel-heading"><div><h2>Analysis activity</h2><p>Recent checks from enabled instructions</p></div><button className="subtle-button"><span className="live-dot"/> Live</button></div>{activityEntries.length ? <div className="activity-list">{activityEntries.map((entry) => <article className="activity-entry" key={entry.log_id}><span className={`activity-mark ${entry.output.matched ? 'matched' : entry.execution_status === 'skipped' ? 'skipped' : ''}`}/><div className="activity-entry-copy"><strong>{entry.instruction_name}</strong><span>{entry.output.symbol} · {entry.output.timeframe} · {entry.output.indicator?.toUpperCase() ?? 'Indicator'} {entry.output.value == null ? 'not ready' : entry.output.value.toFixed(5)}</span><small>{entry.output.message}{entry.output.value == null ? '' : ` · ${entry.output.operator} ${entry.output.threshold}`}</small></div><div className="activity-entry-meta"><strong className={entry.output.matched ? 'matched-text' : ''}>{entry.execution_status === 'skipped' ? 'Waiting' : entry.output.matched ? 'Matched' : 'No match'}</strong><time>{new Date(entry.executed_at).toLocaleString()}</time></div></article>)}</div> : <div className="activity-empty"><div className="empty-icon"><Sparkles size={19}/></div><strong>No analysis results yet</strong><p>{activityStatus}</p><button className="outline-action" onClick={() => setActive('AI instructions')}>Review instructions <span>→</span></button></div>}</section>
-            <section className="panel readiness-panel"><div className="panel-heading"><div><h2>System readiness</h2><p>What’s connected to your workspace</p></div><button className="more-button">···</button></div><div className="readiness-list"><Readiness label="Market data" detail="PostgreSQL candles" state="Connected"/><Readiness label="Database" detail="PostgreSQL" state="Connected"/><Readiness label="Background tasks" detail={analysisStatus.last_run_at ? `Last check ${new Date(analysisStatus.last_run_at).toLocaleTimeString()}` : 'Waiting for scheduler'} state={analysisStatus.status === 'running' ? 'Running' : analysisStatus.status === 'stale' ? 'Stale' : 'Not running'}/></div><div className="readiness-foot"><BookOpen size={15}/><span>Analysis checks completed candles for enabled rules.</span><span className="arrow">→</span></div></section></div>
-          <div className="market-structure-grid"><section className="panel structure-panel"><div className="panel-heading"><div><h2>Detected candle patterns</h2><p>Simple OHLC geometry rules · newest results first</p></div></div>{marketPatterns.length ? <div className="structure-list">{marketPatterns.map((pattern) => <article className="structure-entry" key={pattern.pattern_id}><span className={`direction-badge ${pattern.direction}`}>{pattern.direction}</span><div><strong>{pattern.pattern_type.replaceAll('_', ' ')}</strong><span>{pattern.symbol} · {pattern.timeframe} · {formatLocalTime(pattern.candle_time)}.toLocaleString()</span></div><small>{(pattern.confidence * 100).toFixed(0)}% rule score</small></article>)}</div> : <div className="structure-empty">No candle patterns detected yet. {structureStatus}</div>}</section>
-            <section className="panel structure-panel"><div className="panel-heading"><div><h2>Market regimes</h2><p>EMA 12/26 direction scaled by ATR 14</p></div></div>{marketRegimes.length ? <div className="structure-list">{marketRegimes.map((regime) => <article className="structure-entry" key={regime.regime_id}><span className={`regime-badge ${regime.regime_type}`}>{regime.regime_type === 'insufficient_data' ? 'collecting history' : regime.regime_type}</span><div><strong>{regime.symbol} · {regime.timeframe}</strong><span>{new Date(regime.candle_time).toLocaleString()}{typeof regime.details.ema_distance_atr === 'number' ? ` · EMA gap ${regime.details.ema_distance_atr.toFixed(2)} ATR` : ''}</span></div><small>{regime.regime_type === 'insufficient_data' ? 'Need 26 candles' : `${(regime.confidence * 100).toFixed(0)}% rule score`}</small></article>)}</div> : <div className="structure-empty">{structureStatus}</div>}</section></div>
+          
           <footer><span>FOREX-AI <i>·</i> Version 0.1</span><span>For research and simulation only <i>·</i> Not financial advice</span><span className="footer-status"><span className="live-dot"/> {apiStatus}</span></footer>
           </>}
 

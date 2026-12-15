@@ -3,7 +3,6 @@ import io
 import json
 import math
 import os
-from datetime import datetime, timezone
 import threading
 from contextlib import asynccontextmanager
 from enum import Enum
@@ -37,10 +36,6 @@ from app.data_sources.forex.biquote import BiquoteApiError, BiquoteProvider
 from app.pair_catalog import BY_SYMBOL, CATALOG, split as split_symbol
 from app.paper_funds import account_cash, add_deposit
 from datetime import datetime, timedelta, timezone
-from app.news_context import news_features
-from app.paper_ai import WEIGHTS, _load_features, decide, score_setup
-from app.paper_ai_learning import ALL_KEY, MIN_SAMPLES, load_stats, multipliers_from_stats
-from app.volume_profile import profile_features
 
 
 @asynccontextmanager
@@ -528,7 +523,7 @@ def get_paper_account(
                 WHERE pair.symbol = position.symbol AND candle.timeframe = COALESCE(position.timeframe, 'H1') AND candle.is_final = TRUE
                 ORDER BY candle.candle_time DESC LIMIT 1
             ) AS latest ON TRUE
-            WHERE position.account_id = :account_id ORDER BY position.opened_at DESC LIMIT 200"""), {"account_id": account["account_id"]}).mappings()
+            WHERE position.account_id = :account_id ORDER BY (position.closed_at IS NULL) DESC, position.opened_at DESC LIMIT 200"""), {"account_id": account["account_id"]}).mappings()
 
     positions = [paper_position_payload(row) for row in rows]
     unrealized = sum(float(item["unrealized_pnl"] or 0) for item in positions if item["closed_at"] is None)
@@ -1106,6 +1101,7 @@ def set_catalog_pair(
         open_positions = connection.execute(text("SELECT COUNT(*) FROM simulated_positions WHERE symbol = :symbol AND closed_at IS NULL"), {"symbol": symbol}).scalar_one()
         if int(open_positions):
             raise HTTPException(status_code=409, detail=f"{symbol} has open paper positions. Let them close first.")
+        connection.execute(text("SELECT 1 FROM currency_pairs WHERE enabled = TRUE FOR UPDATE"))  # a second admin request waits here, then sees the first one's result
         others = connection.execute(text("SELECT COUNT(*) FROM currency_pairs WHERE enabled = TRUE AND symbol <> :symbol"), {"symbol": symbol}).scalar_one()
         if not int(others):
             raise HTTPException(status_code=409, detail="Keep at least one pair watched.")

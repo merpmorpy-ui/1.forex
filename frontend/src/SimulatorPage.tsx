@@ -1,7 +1,7 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { CollapsibleList } from './ui';
 
-const apiBase = ((import.meta.env.VITE_API_BASE as string | undefined) ?? 'http://127.0.0.1:8000').replace(/\/+$/, '');
+const apiBase = 'http://127.0.0.1:8000';
 const canEditRoles = ['admin', 'researcher'];
 
 type Props = { session: { access_token: string; role: string }; refreshKey: number };
@@ -84,7 +84,10 @@ export default function SimulatorPage({ session, refreshKey }: Props) {
           request('/api/simulation/account'), request('/api/simulation/backtests'),
           request('/api/simulation/ai'), request('/api/simulation/ai/performance'), request('/api/market/pairs'),
         ]);
-        const decisionData = await request(`/api/simulation/ai/decisions?limit=100&include_hold=${hideHolds ? 'false' : 'true'}`);
+        let decisionData: { decisions: Decision[] } = { decisions: [] };
+        let decisionError = '';
+        try { decisionData = await request(`/api/simulation/ai/decisions?limit=100&include_hold=${hideHolds ? 'false' : 'true'}`); }
+        catch (error) { decisionError = error instanceof Error ? error.message : 'unknown error'; }  // the rest of the page still loads
         if (!active) return;
         const raw = accountData.account as Account;
         setAccount(raw);
@@ -101,9 +104,9 @@ export default function SimulatorPage({ session, refreshKey }: Props) {
         })));
         setBacktests(backtestData.backtests as Backtest[]);
         setAi(aiData as AiState);
-        setDecisions(decisionData.decisions as Decision[]);
+        setDecisions(decisionData.decisions);
         setPerformance(performanceData as Performance);
-        setStatus('');
+        setStatus(decisionError ? `The AI decisions list could not be loaded: ${decisionError}` : '');
       } catch (error) { if (active) setStatus(error instanceof Error ? error.message : 'Simulator data could not be loaded.'); }
     };
     void load();
@@ -129,11 +132,11 @@ export default function SimulatorPage({ session, refreshKey }: Props) {
     setDeposits(accountData.deposits as Deposit[]);
   }
   async function addFunds(amount: number) {
-    try {
-      await request('/api/simulation/deposit', 'POST', { amount });
-      await reload();
-      setStatus(`Added $${amount.toLocaleString()} to the paper account.`);
-    } catch (error) { setStatus(error instanceof Error ? error.message : 'Funds could not be added.'); }
+    try { await request('/api/simulation/deposit', 'POST', { amount }); }
+    catch (error) { setStatus(error instanceof Error ? error.message : 'Funds could not be added.'); return; }
+    setStatus(`Added $${amount.toLocaleString()} to the paper account.`);
+    try { await reload(); }
+    catch { setStatus(`Added $${amount.toLocaleString()}. The new balance will show on the next refresh.`); }  // the deposit worked even if this reload did not
   }
   async function saveTopup(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();

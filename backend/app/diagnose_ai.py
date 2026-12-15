@@ -208,7 +208,7 @@ def main() -> None:
                         except Exception:
                             report("FAIL", f"{pair['symbol']} {tf}: scoring crashed. This is what the scheduler hides in its log:")
                             print("".join("      " + line for line in traceback.format_exc().splitlines(True)))
-                            break
+                            continue  # keep going: the other timeframes may fail differently, or not at all
                         if not enabled_accounts:
                             continue  # run_paper_ai would exit at once: nobody has an account with the AI on
                         try:
@@ -218,7 +218,6 @@ def main() -> None:
                         except Exception:
                             report("FAIL", f"{pair['symbol']} {tf}: the AI crashed. This is what the scheduler hides in its log:")
                             print("".join("      " + line for line in traceback.format_exc().splitlines(True)))
-                            break
             finally:
                 transaction.rollback()
 

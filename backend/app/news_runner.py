@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import os
 from datetime import date, datetime, timedelta, timezone
@@ -70,7 +71,13 @@ def upsert_events(connection: Connection, events: list[dict[str, Any]]) -> int:
 
 def _events_due(connection: Connection, now: datetime) -> bool:
     row = connection.execute(text("SELECT setting_value FROM system_settings WHERE setting_name = 'fred_events_refreshed_at'")).scalar()
-    return not row or now - datetime.fromisoformat(str(row.get("at") if isinstance(row, dict) else row)) > timedelta(hours=EVENTS_REFRESH_HOURS)
+    try:
+        if isinstance(row, (str, bytes)):  # some drivers hand jsonb back as text
+            row = json.loads(row)
+        stamp = row.get("at") if isinstance(row, dict) else row
+        return not stamp or now - datetime.fromisoformat(str(stamp)) > timedelta(hours=EVENTS_REFRESH_HOURS)
+    except (ValueError, TypeError, AttributeError):
+        return True  # an unreadable timestamp means refresh now and overwrite it
 
 
 def run_news_cycle(engine: Any, now: datetime | None = None) -> dict[str, Any]:
@@ -99,7 +106,7 @@ def run_news_cycle(engine: Any, now: datetime | None = None) -> dict[str, Any]:
             if due:
                 provider = FredCalendarProvider(fred_key)
                 try:
-                    events = provider.fetch_upcoming(date.today())
+                    events = provider.fetch_upcoming(now.date())
                 finally:
                     provider.close()
                 with engine.begin() as connection:

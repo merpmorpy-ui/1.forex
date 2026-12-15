@@ -202,6 +202,8 @@ def run_paper_ai(connection: Connection, pair_id: int, symbol: str, timeframe: s
     atr, close = indicators.get("atr14"), float(series[-1]["close"]) if series else None
     if timeframe not in config["timeframes"] or len(series) < 35 or not atr or close is None:
         return 0
+    # Safety net: switching the AI on must always leave the user with a paper account to trade with.
+    connection.execute(text("INSERT INTO paper_accounts (user_id) SELECT user_id FROM paper_ai_settings WHERE enabled = TRUE ON CONFLICT (user_id) DO NOTHING"))
     accounts = connection.execute(text("""SELECT account.account_id FROM paper_accounts AS account
         JOIN paper_ai_settings AS setting ON setting.user_id = account.user_id
         WHERE setting.enabled = TRUE ORDER BY account.account_id""")).scalars().all()

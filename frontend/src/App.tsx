@@ -7,7 +7,7 @@ import EconomicNewsPage from './EconomicNewsPage';
 import SettingsPage from './SettingsPage';
 import HelpPage from './HelpPage';
 type AuthSession = { access_token: string; token_type: string; username: string; role: 'admin' | 'researcher' | 'viewer' };
-const apiBase = 'http://127.0.0.1:8000';
+const apiBase = ((import.meta.env.VITE_API_BASE as string | undefined) ?? 'http://127.0.0.1:8000').replace(/\/+$/, '');
 const sessionKey = 'forex-ai-session';
 
 function readSession(): AuthSession | null {

@@ -4,6 +4,8 @@ import json
 import math
 import os
 from datetime import datetime, timezone
+import threading
+from contextlib import asynccontextmanager
 from enum import Enum
 from typing import Annotated, Literal
 
@@ -41,11 +43,26 @@ from app.paper_ai_learning import ALL_KEY, MIN_SAMPLES, load_stats, multipliers_
 from app.volume_profile import profile_features
 
 
-app = FastAPI(title="FOREX-AI API", version="0.1.0")
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    # RUN_SCHEDULER=1 runs the collector and analysis inside this process (for one free always-on web service).
+    # Leave it unset on your own computer and keep using python -m app.scheduler.
+    stop = threading.Event()
+    worker = None
+    if os.getenv("RUN_SCHEDULER", "").strip().lower() in ("1", "true", "yes"):
+        from app.cloud_scheduler import run_loop
+
+        worker = threading.Thread(target=run_loop, args=(stop,), name="forex-ai-scheduler", daemon=True)
+        worker.start()
+    yield
+    stop.set()
+
+
+app = FastAPI(title="FOREX-AI API", version="0.1.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_origins=[origin.strip() for origin in os.getenv("CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173").split(",") if origin.strip()],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -499,6 +516,7 @@ def get_paper_account(
 ) -> dict[str, object]:
     user_id = int(current_user["user_id"])
     connection.execute(text("INSERT INTO paper_accounts (user_id) VALUES (:user_id) ON CONFLICT (user_id) DO NOTHING"), {"user_id": user_id})
+    connection.commit()  # keep the account that was just created: without this it is rolled back when the request ends
     account = connection.execute(text("SELECT account_id, starting_balance, created_at FROM paper_accounts WHERE user_id = :user_id"), {"user_id": user_id}).mappings().one()
     rows = connection.execute(text("""SELECT position.position_id, position.symbol, position.side, position.quantity,
                 position.entry_price, position.exit_price, position.opened_at, position.closed_at,
@@ -578,6 +596,7 @@ def set_paper_ai(body: PaperAiUpdate, current_user: Annotated[dict[str, object],
         if not chosen or len(chosen) != len(set(body.timeframes)):
             raise HTTPException(status_code=422, detail=f"Choose at least one of: {', '.join(available)}.")
     user_id = int(current_user["user_id"])
+    connection.execute(text("INSERT INTO paper_accounts (user_id) VALUES (:user_id) ON CONFLICT (user_id) DO NOTHING"), {"user_id": user_id})
     row = connection.execute(text("""INSERT INTO paper_ai_settings (user_id, enabled, timeframes, updated_at)
         VALUES (:user_id, COALESCE(CAST(:enabled AS boolean), FALSE), COALESCE(CAST(:timeframes AS text), :default_timeframes), now())
         ON CONFLICT (user_id) DO UPDATE SET enabled = COALESCE(CAST(:enabled AS boolean), paper_ai_settings.enabled),

@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 
-const apiBase = 'http://127.0.0.1:8000';
+const apiBase = ((import.meta.env.VITE_API_BASE as string | undefined) ?? 'http://127.0.0.1:8000').replace(/\/+$/, '');
 const canEditRoles = ['admin', 'researcher'];
 
 type Props = { session: { access_token: string; role: string }; refreshKey: number; onImportCsv: () => void };

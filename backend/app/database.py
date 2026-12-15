@@ -19,6 +19,7 @@ def _engine_for(
     host: str,
     port: int,
     database: str,
+    sslmode: str = "",
 ) -> Engine:
     url = URL.create(
         "postgresql+psycopg",
@@ -27,8 +28,11 @@ def _engine_for(
         host=host,
         port=port,
         database=database,
+        query={"sslmode": sslmode} if sslmode else {},
     )
-    return create_engine(url, pool_pre_ping=True)
+    # pre_ping replaces connections a serverless database closed while it slept. The long connect
+    # timeout covers the moment the database is waking up.
+    return create_engine(url, pool_pre_ping=True, pool_recycle=240, connect_args={"connect_timeout": 30})
 
 
 def get_engine() -> Engine:
@@ -51,6 +55,7 @@ def get_engine() -> Engine:
         host=os.getenv("DB_HOST", "127.0.0.1"),
         port=port,
         database=os.environ["DB_NAME"],
+        sslmode=os.getenv("DB_SSLMODE", "").strip(),
     )
 
 

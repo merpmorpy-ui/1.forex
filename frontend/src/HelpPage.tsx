@@ -40,6 +40,7 @@ const sections: Section[] = [
       { title: '“Another scheduler instance already holds the database lock”', note: 'A scheduler is already running in another terminal. Close it, or wait a minute after stopping it.', lines: [] },
       { title: '“permission denied for table …”', note: 'The table was created by another database user. Run this as postgres, naming the table from the error:', lines: ['psql -h 127.0.0.1 -U postgres -d forex_ai', 'GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE table_name TO forex_app;', 'GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO forex_app;'] },
       { title: '“must be owner of table …” from apply_schema', note: 'Same cause. Run this as postgres, then apply the schema again:', lines: ['ALTER TABLE table_name OWNER TO forex_app;'] },
+      { title: 'The AI never trades (ai_actions is 0 in the scheduler log)', note: 'ai_actions only counts positions opened or closed in that one pass, so it is 0 most of the time. To see why the AI waits, and whether it is failing quietly, run this from backend. Add --sweep to test other score thresholds.', lines: ['python -m app.diagnose_ai', 'python -m app.diagnose_ai --sweep'] },
       { title: 'The top bar says “API offline”', note: 'Start the API (terminal 1) and check that it prints no errors.', lines: [] },
       { title: 'A key shows “Not set” in Settings', note: 'Edit backend\\.env, then restart both the API and the scheduler. They read the file only when they start.', lines: [] },
     ],

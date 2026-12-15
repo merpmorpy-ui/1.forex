@@ -1,7 +1,7 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { CollapsibleList } from './ui';
 
-const apiBase = 'http://127.0.0.1:8000';
+const apiBase = ((import.meta.env.VITE_API_BASE as string | undefined) ?? 'http://127.0.0.1:8000').replace(/\/+$/, '');
 const canEditRoles = ['admin', 'researcher'];
 
 type Props = { session: { access_token: string; role: string }; refreshKey: number };
@@ -202,7 +202,7 @@ export default function SimulatorPage({ session, refreshKey }: Props) {
           <span>{decision.exit_reason ? `${exitName[decision.exit_reason] ?? decision.exit_reason} · ${decision.r_multiple == null ? '' : `${signed(decision.r_multiple)} R · `}${decision.pnl == null ? '' : money(decision.pnl)}` : `Score ${decision.score == null ? '—' : signed(decision.score)}${parts ? ` = ${parts}` : ''}`}</span>
           <small>{decision.regime ? `Regime ${decision.regime}` : ''}{decision.news_event ? ` · News event: ${decision.news_event}` : ''}{decision.news_bias != null ? ` · News bias ${signed(decision.news_bias)}` : ''}</small>
         </div></article>;
-      })}</CollapsibleList> : <div className="instruction-empty">No decisions yet. Enable the AI and wait for a completed candle.</div>}
+      })}</CollapsibleList> : <div className="instruction-empty">{hideHolds ? 'No trades yet. Untick “Hide holds” to see every decision and why the AI chose to wait.' : 'No decisions yet. Enable the AI and wait for a completed candle.'}</div>}
     </section>
 
     <section className="panel instruction-panel"><div className="panel-heading"><div><h2>Performance</h2><p>Closed trades only, each decision counted once even if several accounts took it. Average R is profit divided by the initial risk after costs.</p></div></div>

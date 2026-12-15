@@ -1,8 +1,13 @@
 import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import { Activity, ArrowDownRight, ArrowUpRight, Bell, BookOpen, ChartNoAxesCombined, ChevronDown, CircleHelp, Clock3, LayoutDashboard, LogOut, Newspaper, Settings2, ShieldCheck, SlidersHorizontal, Sparkles, WalletCards } from 'lucide-react';
 import { createChart, ColorType, CrosshairMode, CandlestickSeries, LineSeries, TickMarkType, type Time, type UTCTimestamp, type IChartApi, type ISeriesApi } from 'lightweight-charts';
+import SimulatorPage from './SimulatorPage';
+import AiAnalysisPage from './AiAnalysisPage';
+import EconomicNewsPage from './EconomicNewsPage';
+import SettingsPage from './SettingsPage';
+import HelpPage from './HelpPage';
 type AuthSession = { access_token: string; token_type: string; username: string; role: 'admin' | 'researcher' | 'viewer' };
-const apiBase = 'http://127.0.0.1:8000';
+const apiBase = ((import.meta.env.VITE_API_BASE as string | undefined) ?? 'http://127.0.0.1:8000').replace(/\/+$/, '');
 const sessionKey = 'forex-ai-session';
 
 function readSession(): AuthSession | null {
@@ -35,10 +40,6 @@ type AnalysisStatus = { status: 'not_started' | 'running' | 'stale'; last_run_at
 type ActivityEntry = { log_id: number; instruction_id: number | null; instruction_name: string; execution_status: 'succeeded' | 'skipped' | 'failed'; output: { symbol: string; timeframe: string; candle_time: string; indicator: string; value: number | null; operator: string; threshold: number; matched: boolean; message: string }; executed_at: string };
 type MarketPattern = { pattern_id: number; symbol: string; timeframe: string; candle_time: string; pattern_type: string; direction: 'bullish' | 'bearish' | 'neutral'; confidence: number; details: Record<string, number | string> };
 type MarketRegime = { regime_id: number; symbol: string; timeframe: string; candle_time: string; regime_type: 'uptrend' | 'downtrend' | 'ranging' | 'insufficient_data'; confidence: number; details: Record<string, number | string> };
-type PaperPosition = { position_id: number; symbol: string; side: 'long' | 'short'; quantity: number; entry_price: number; mark_price: number; unrealized_pnl: number; realized_pnl: number | null; opened_at: string; closed_at: string | null };
-type PaperAccount = { starting_balance: number; balance: number; equity: number; realized_pnl: number; unrealized_pnl: number };
-type Backtest = { backtest_id: number; symbol: string; timeframe: string; parameters: { oversold: number; overbought: number; candles: number }; results: { trade_count: number; win_rate: number; net_pnl: number; max_drawdown: number; trades: { side: string; entry_time: string; exit_time: string; pnl: number; forced_close?: boolean }[] }; created_at: string };
-type SharedLearning = { observations: number; win_rate: number; net_pnl: number; strategy_version: string };
 
 function formatPrice(value: number | null) {
   if (value === null) return '—';
@@ -92,6 +93,7 @@ function TrendContextBadge({ pattern }: { pattern: MarketPattern }) {
   );
 }
 
+
 function formatIndicator(value: number | null | undefined, digits = 5, ready = true) {
   return value == null ? ready ? '—' : 'Need more candles' : value.toFixed(digits);
 }
@@ -119,20 +121,13 @@ function App() {
   const [analysisStatus, setAnalysisStatus] = useState<AnalysisStatus>({ status: 'not_started' });
   const [activityEntries, setActivityEntries] = useState<ActivityEntry[]>([]);
   const [activityStatus, setActivityStatus] = useState('Loading recent analysis…');
+  const [showNonMatching, setShowNonMatching] = useState(false);
   const [marketPatterns, setMarketPatterns] = useState<MarketPattern[]>([]);
   const [marketRegimes, setMarketRegimes] = useState<MarketRegime[]>([]);
   const [structureStatus, setStructureStatus] = useState('Loading market structure…');
   const [instructionStatus, setInstructionStatus] = useState('');
   const [instructionForm, setInstructionForm] = useState({ name: '', description: '', indicator: 'rsi14' as 'rsi14' | 'macd', operator: 'below' as 'below' | 'above', threshold: '30', priority: '100' });
   const [chartStatus, setChartStatus] = useState('Choose a pair to view its candles.');
-  const [paperAccount, setPaperAccount] = useState<PaperAccount | null>(null);
-  const [paperPositions, setPaperPositions] = useState<PaperPosition[]>([]);
-  const [simStatus, setSimStatus] = useState('');
-  const [tradeForm, setTradeForm] = useState({ symbol: 'EUR/USD', side: 'long' as 'long' | 'short', quantity: '1000' });
-  const [backtestForm, setBacktestForm] = useState({ symbol: 'EUR/USD', timeframe: 'H1', oversold: '30', overbought: '70', quantity: '1000', spread_pips: '1', slippage_pips: '0.2', limit: '5000' });
-  const [backtests, setBacktests] = useState<Backtest[]>([]);
-  const [paperAiEnabled, setPaperAiEnabled] = useState(false);
-  const [sharedLearning, setSharedLearning] = useState<SharedLearning>({ observations: 0, win_rate: 0, net_pnl: 0, strategy_version: 'rsi14-fixed-v1' });
 
   useEffect(() => {
     fetch(`${apiBase}/api/health`)
@@ -156,38 +151,6 @@ function App() {
     return () => window.clearInterval(timer);
   }, [session?.access_token]);
 
-  useEffect(() => {
-    if (!session?.access_token) return;
-    const loadSimulator = async () => {
-      try {
-        const headers = { Authorization: `Bearer ${session.access_token}` };
-        const [accountResponse, backtestResponse] = await Promise.all([
-          fetch(`${apiBase}/api/simulation/account`, { headers }),
-          fetch(`${apiBase}/api/simulation/backtests`, { headers }),
-        ]);
-        const [accountData, backtestData] = await Promise.all([accountResponse.json(), backtestResponse.json()]);
-        if (!accountResponse.ok || !backtestResponse.ok) throw new Error('Simulator data could not be loaded. Apply the database schema update and try again.');
-                const account = accountData.account as Record<keyof PaperAccount, unknown>;
-        setPaperAccount({
-          starting_balance: Number(account.starting_balance), balance: Number(account.balance),
-          equity: Number(account.equity), realized_pnl: Number(account.realized_pnl),
-          unrealized_pnl: Number(account.unrealized_pnl),
-        });
-        setPaperPositions((accountData.positions as Record<string, unknown>[]).map((position) => ({
-          ...(position as unknown as PaperPosition),
-          quantity: Number(position.quantity), entry_price: Number(position.entry_price),
-          mark_price: Number(position.mark_price), unrealized_pnl: Number(position.unrealized_pnl),
-          realized_pnl: position.realized_pnl == null ? null : Number(position.realized_pnl),
-        })));
-        setBacktests(backtestData.backtests as Backtest[]);
-        const aiData = await simulatorRequest('/api/simulation/ai') as { enabled: boolean; shared_learning: SharedLearning };
-        setPaperAiEnabled(aiData.enabled);
-        setSharedLearning(aiData.shared_learning);
-        setSimStatus('');
-      } catch (error) { setSimStatus(error instanceof Error ? error.message : 'Simulator data could not be loaded.'); }
-    };
-    void loadSimulator();
-  }, [session?.access_token, marketRefresh]);
 
   useEffect(() => {
     if (!session?.access_token) return;
@@ -213,7 +176,7 @@ function App() {
       try {
         const headers = { Authorization: `Bearer ${session.access_token}` };
         const [patternResponse, regimeResponse] = await Promise.all([
-          fetch(`${apiBase}/api/analysis/patterns?limit=50`, { headers }),
+          fetch(`${apiBase}/api/analysis/patterns?limit=200`, { headers }),
           fetch(`${apiBase}/api/analysis/regimes`, { headers }),
         ]);
         const [patternData, regimeData] = await Promise.all([patternResponse.json(), regimeResponse.json()]);
@@ -371,36 +334,9 @@ function App() {
     }
   }
 
-  async function simulatorRequest(path: string, method = 'GET', body?: object) {
-    if (!session) return null;
-    const response = await fetch(`${apiBase}${path}`, { method, headers: { Authorization: `Bearer ${session.access_token}`, ...(body ? { 'Content-Type': 'application/json' } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}) });
-    const data = await response.json();
-    if (!response.ok) throw new Error(data.detail ?? 'Simulator request failed.');
-    return data;
-  }
+  
 
-  async function openPaperTrade(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault(); setSimStatus('Opening paper position…');
-    try { await simulatorRequest('/api/simulation/positions', 'POST', { ...tradeForm, quantity: Number(tradeForm.quantity) }); setMarketRefresh((value) => value + 1); setSimStatus('Paper position opened at the latest completed H1 close.'); }
-    catch (error) { setSimStatus(error instanceof Error ? error.message : 'Could not open paper position.'); }
-  }
-
-  async function closePaperTrade(positionId: number) {
-    setSimStatus('Closing paper position…');
-    try { await simulatorRequest(`/api/simulation/positions/${positionId}/close`, 'POST'); setMarketRefresh((value) => value + 1); setSimStatus('Paper position closed at the latest completed H1 close.'); }
-    catch (error) { setSimStatus(error instanceof Error ? error.message : 'Could not close paper position.'); }
-  }
-
-  async function submitBacktest(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault(); setSimStatus('Running historical backtest…');
-    try { const result = await simulatorRequest('/api/simulation/backtests', 'POST', { ...backtestForm, oversold: Number(backtestForm.oversold), overbought: Number(backtestForm.overbought), quantity: Number(backtestForm.quantity), spread_pips: Number(backtestForm.spread_pips), slippage_pips: Number(backtestForm.slippage_pips), limit: Number(backtestForm.limit) }) as Backtest; setBacktests((current) => [result, ...current.filter((item) => item.backtest_id !== result.backtest_id)]); setSimStatus('Backtest complete. Results were saved to your history.'); }
-    catch (error) { setSimStatus(error instanceof Error ? error.message : 'Backtest failed.'); }
-  }
-
-  async function togglePaperAi() {
-    try { const result = await simulatorRequest('/api/simulation/ai', 'PUT', { enabled: !paperAiEnabled }) as { enabled: boolean }; setPaperAiEnabled(result.enabled); setSimStatus(result.enabled ? 'Automated paper trading enabled. It will act on newly completed H1 candles.' : 'Automated paper trading paused.'); }
-    catch (error) { setSimStatus(error instanceof Error ? error.message : 'Could not update AI setting.'); }
-  }
+  const visibleActivity = activityEntries.filter((entry) => showNonMatching || entry.output.matched || entry.execution_status === 'failed');
 
   if (!session) return <LoginScreen onLogin={signIn} />;
 
@@ -411,27 +347,53 @@ function App() {
         <div className="workspace"><span className="workspace-dot" /> Research workspace <ChevronDown size={14} /></div>
         <div className="nav-label">WORKSPACE</div>
         <nav>{nav.map(({ label, icon: Icon }) => <button className={`nav-item ${active === label ? 'selected' : ''}`} key={label} onClick={() => setActive(label)}><Icon size={17} /><span>{label}</span>{label === 'AI instructions' && <span className="nav-count">{instructions.length}</span>}</button>)}</nav>
-        <div className="sidebar-bottom"><div className="nav-label">SYSTEM</div><div className="system-card"><div className="system-title"><span className="live-dot" /> System status <span className="operational">Ready</span></div><p>Background analysis is standing by.</p></div><button className="nav-item"><Settings2 size={17} /><span>Settings</span></button><button className="nav-item"><CircleHelp size={17} /><span>Help & documentation</span></button></div>
+        <div className="sidebar-bottom"><div className="nav-label">SYSTEM</div><div className="system-card"><div className="system-title"><span className="live-dot" /> System status <span className="operational">Ready</span></div><p>Background analysis is standing by.</p></div><button className={`nav-item ${active === 'Settings' ? 'selected' : ''}`} onClick={() => setActive('Settings')}><Settings2 size={17} /><span>Settings</span></button><button className={`nav-item ${active === 'Help' ? 'selected' : ''}`} onClick={() => setActive('Help')}><CircleHelp size={17} /><span>Help & documentation</span></button></div>
         <div className="profile"><div className="avatar">{session.username.slice(0, 1).toUpperCase()}</div><div><strong>{session.username}</strong><small>{session.role}</small></div><button className="profile-logout" title="Sign out" onClick={signOut}><LogOut size={15}/></button></div>
       </aside>
 
       <main className="main-content">
-        <header className="topbar"><div className="breadcrumbs">Workspace <span>/</span> <strong>{active}</strong></div><div className="topbar-right"><div className="market-open"><span className="live-dot" /> Market open</div><button className="icon-button" aria-label="Notifications"><Bell size={17} /><i /></button><div className="top-divider"/><div className="date-label"><Clock3 size={15}/> Tuesday, 4 Dec</div></div></header>
+        <header className="topbar"><div className="breadcrumbs">Workspace <span>/</span> <strong>{active}</strong></div><div className="topbar-right"><div className="market-open"><span className="live-dot" /> Market open</div><button className="icon-button" aria-label="Notifications"><Bell size={17} /><i /></button><div className="top-divider"/><div className="date-label"><Clock3 size={15}/> {new Date().toLocaleDateString([], { weekday: 'long', day: 'numeric', month: 'short' })}</div></div></header>
         <div className="page-content">
-          {active === 'Trading simulator' ? <section className="instruction-page">
-            <section className="welcome-row"><div><div className="eyebrow"><span className="eyebrow-line"/> PAPER TRADING & RESEARCH</div><h1>Trading simulator<span className="title-dot">.</span></h1><p className="subtitle">Practice positions and test an RSI strategy on stored completed candles.</p></div></section>
-            {simStatus && <p className="import-status" role="status">{simStatus}</p>}
-            <div className="sim-stat-grid">{[['Starting balance', paperAccount ? `$${paperAccount.starting_balance.toFixed(2)}` : '—'], ['Cash balance', paperAccount ? `$${paperAccount.balance.toFixed(2)}` : '—'], ['Paper equity', paperAccount ? `$${paperAccount.equity.toFixed(2)}` : '—'], ['Open P&L', paperAccount ? `${paperAccount.unrealized_pnl >= 0 ? '+' : ''}$${paperAccount.unrealized_pnl.toFixed(2)}` : '—']].map(([label, value]) => <article className="panel sim-stat" key={label}><span>{label}</span><strong>{value}</strong></article>)}</div>
-            <section className="panel instruction-panel"><div className="panel-heading"><div><h2>Automated paper trader</h2><p>RSI 14 on completed H1 candles · 1,000 units · virtual fills only · strategy changes require separate validation</p></div>{['admin', 'researcher'].includes(session.role) && <button className="outline-action" onClick={() => void togglePaperAi()}>{paperAiEnabled ? 'Pause AI' : 'Enable AI'}</button>}</div><div className="sim-learning-copy"><strong>Shared learning pool</strong><span>{sharedLearning.observations} closed trade outcomes · {sharedLearning.win_rate}% winning · net P&amp;L ${sharedLearning.net_pnl.toFixed(2)} across participating accounts</span><small>Accounts share anonymized trade features and outcomes. Results are recorded for analysis; the live strategy stays fixed until a separate out of sample validation process is implemented.</small></div></section>
-            <section className="panel instruction-panel"><div className="panel-heading"><div><h2>Paper positions</h2><p>Fills use the latest completed H1 close; P&L excludes spread and slippage.</p></div></div>
-              {['admin', 'researcher'].includes(session.role) && <form className="instruction-form" onSubmit={openPaperTrade}><label>Pair<select value={tradeForm.symbol} onChange={(event) => setTradeForm({ ...tradeForm, symbol: event.target.value })}>{['EUR/USD', 'GBP/USD', 'USD/JPY', 'AUD/USD'].map((pair) => <option key={pair}>{pair}</option>)}</select></label><label>Side<select value={tradeForm.side} onChange={(event) => setTradeForm({ ...tradeForm, side: event.target.value as 'long' | 'short' })}><option value="long">Long</option><option value="short">Short</option></select></label><label>Quantity<input type="number" min="0.01" max="1000000" step="any" required value={tradeForm.quantity} onChange={(event) => setTradeForm({ ...tradeForm, quantity: event.target.value })}/></label><button className="login-submit" type="submit">Open paper position →</button></form>}
-              <div className="sim-position-list">{paperPositions.length ? paperPositions.map((position) => <article className="instruction-card" key={position.position_id}><div className="instruction-card-copy"><strong>{position.symbol} · {position.side.toUpperCase()} · {Number(position.quantity).toLocaleString()}</strong><span>Entry {formatPrice(Number(position.entry_price))} · Mark {formatPrice(Number(position.mark_price))} · {new Date(position.opened_at).toLocaleString()}</span><small>{position.closed_at ? `Realized P&L ${Number(position.realized_pnl).toFixed(2)}` : `Unrealized P&L ${Number(position.unrealized_pnl).toFixed(2)}`}</small></div>{!position.closed_at && ['admin', 'researcher'].includes(session.role) && <button className="outline-action" onClick={() => void closePaperTrade(position.position_id)}>Close at latest H1</button>}</article>) : <div className="instruction-empty">No paper positions yet. Open one after importing completed H1 candles.</div>}</div>
+          {active === 'Trading simulator' ? <SimulatorPage session={session} refreshKey={marketRefresh} />
+           : active === 'AI analysis' ? <AiAnalysisPage session={session} refreshKey={marketRefresh} />
+           : active === 'Economic news' ? <EconomicNewsPage session={session} refreshKey={marketRefresh} />
+           : active === 'Settings' ? <SettingsPage session={session} refreshKey={marketRefresh} onImportCsv={() => setActive('Overview')} />
+           : active === 'Help' ? <HelpPage />
+           : active === 'Market analysis' ? <section className="instruction-page">
+           
+            <section className="welcome-row"><div><div className="eyebrow"><span className="eyebrow-line"/> TECHNICAL RESEARCH</div><h1>Market analysis<span className="title-dot">.</span></h1><p className="subtitle">One pair in depth: chart, indicators, candle patterns and the trend on every timeframe.</p></div></section>
+            <section className="panel candle-panel">
+              <div className="panel-heading"><div><h2>{selectedPair || 'Choose a pair'} · {timeframe}</h2><p>{chartStatus}</p></div><div className="chart-controls"><label htmlFor="analysis-pair">Pair</label><select id="analysis-pair" className="timeframe-picker" value={selectedPair} onChange={(event) => setSelectedPair(event.target.value)} disabled={!pairs.length}>{pairs.map((pair) => <option key={pair.symbol} value={pair.symbol}>{pair.symbol}</option>)}</select><label htmlFor="analysis-timeframe">Timeframe</label><select id="analysis-timeframe" className="timeframe-picker" value={timeframe} onChange={(event) => setTimeframe(event.target.value)}>{['M1', 'M15', 'M30', 'H1', 'H4', 'D1'].map((item) => <option key={item}>{item}</option>)}</select></div></div>
+              {candles.length ? <CandlestickChart candles={candles} indicators={indicators} resetKey={`${selectedPair}-${timeframe}`} /> : <div className="candle-empty"><Activity size={20}/><strong>No candles to display</strong><span>{chartStatus}</span></div>}
+              <section className="indicator-panel" aria-label="Core technical indicators">
+                <div className="indicator-heading"><strong>Core technical indicators</strong><span>Calculated from completed {timeframe} candles</span></div>
+                <div className="indicator-grid">
+                  <IndicatorValue label="SMA · 20" value={formatIndicator(indicators?.latest.sma20, 5, (indicatorCandleCount ?? 0) >= 20)}/>
+                  <IndicatorValue label="SMA · 50" value={formatIndicator(indicators?.latest.sma50, 5, (indicatorCandleCount ?? 0) >= 50)}/>
+                  <IndicatorValue label="EMA · 12" value={formatIndicator(indicators?.latest.ema12, 5, (indicatorCandleCount ?? 0) >= 12)}/>
+                  <IndicatorValue label="EMA · 26" value={formatIndicator(indicators?.latest.ema26, 5, (indicatorCandleCount ?? 0) >= 26)}/>
+                  <IndicatorValue label="RSI · 14" value={formatIndicator(indicators?.latest.rsi14, 2, (indicatorCandleCount ?? 0) >= 15)}/>
+                  <IndicatorValue label="MACD · 12/26/9" value={formatIndicator(indicators?.latest.macd, 6, (indicatorCandleCount ?? 0) >= 26)} detail={`Signal ${formatIndicator(indicators?.latest.macd_signal, 6, (indicatorCandleCount ?? 0) >= 34)} · Hist ${formatIndicator(indicators?.latest.macd_histogram, 6, (indicatorCandleCount ?? 0) >= 34)}`}/>
+                  <IndicatorValue label="ATR · 14" value={formatIndicator(indicators?.latest.atr14, 5, (indicatorCandleCount ?? 0) >= 14)}/>
+                </div>
+              </section>
             </section>
-            <section className="panel instruction-panel"><div className="panel-heading"><div><h2>Historical RSI backtest</h2><p>Long at RSI ≤ oversold, short at RSI ≥ overbought; exit at the opposite threshold. Uses next available close and modeled transaction costs.</p></div></div>
-              {['admin', 'researcher'].includes(session.role) && <form className="instruction-form" onSubmit={submitBacktest}><label>Pair<select value={backtestForm.symbol} onChange={(event) => setBacktestForm({ ...backtestForm, symbol: event.target.value })}>{['EUR/USD', 'GBP/USD', 'USD/JPY', 'AUD/USD'].map((pair) => <option key={pair}>{pair}</option>)}</select></label><label>Timeframe<select value={backtestForm.timeframe} onChange={(event) => setBacktestForm({ ...backtestForm, timeframe: event.target.value })}>{['M1','M5','M15','M30','H1','H4','D1','W1','MN1'].map((item) => <option key={item}>{item}</option>)}</select></label><label>Oversold RSI<input type="number" min="1" max="49" value={backtestForm.oversold} onChange={(event) => setBacktestForm({ ...backtestForm, oversold: event.target.value })}/></label><label>Overbought RSI<input type="number" min="51" max="99" value={backtestForm.overbought} onChange={(event) => setBacktestForm({ ...backtestForm, overbought: event.target.value })}/></label><label>Units<input type="number" min="0.01" max="1000000" step="any" value={backtestForm.quantity} onChange={(event) => setBacktestForm({ ...backtestForm, quantity: event.target.value })}/></label><label>Spread (pips)<input type="number" min="0" max="100" step="any" value={backtestForm.spread_pips} onChange={(event) => setBacktestForm({ ...backtestForm, spread_pips: event.target.value })}/></label><label>Slippage (pips)<input type="number" min="0" max="100" step="any" value={backtestForm.slippage_pips} onChange={(event) => setBacktestForm({ ...backtestForm, slippage_pips: event.target.value })}/></label><label>Max candles<input type="number" min="100" max="20000" step="100" value={backtestForm.limit} onChange={(event) => setBacktestForm({ ...backtestForm, limit: event.target.value })}/></label><button className="login-submit" type="submit">Run backtest →</button></form>}
-              <div className="sim-position-list">{backtests.length ? backtests.map((item) => <article className="instruction-card" key={item.backtest_id}><div className="instruction-card-copy"><strong>{item.symbol} · {item.timeframe} · RSI {item.parameters.oversold}/{item.parameters.overbought}</strong><span>{item.parameters.candles} candles · {item.results.trade_count} closed trades · {item.results.win_rate}% wins · Max drawdown $ {item.results.max_drawdown.toFixed(2)}</span><small>Net P&L {item.results.net_pnl >= 0 ? '+' : ''}${item.results.net_pnl.toFixed(2)} · {new Date(item.created_at).toLocaleString()}</small></div></article>) : <div className="instruction-empty">No backtests saved yet. Import historical completed candles, then run a test.</div>}</div>
-            </section>
-          </section> : active === 'AI instructions' ? <section className="instruction-page">
+            <div className="market-structure-grid">
+              <section className="panel structure-panel"><div className="panel-heading"><div><h2>Trend on every timeframe</h2><p>{(() => {
+                const known = marketRegimes.filter((regime) => regime.symbol === selectedPair && regime.regime_type !== 'insufficient_data');
+                const up = known.filter((regime) => regime.regime_type === 'uptrend').length;
+                const down = known.filter((regime) => regime.regime_type === 'downtrend').length;
+                if (!known.length) return 'No regime stored for this pair yet.';
+                return up === known.length ? 'All timeframes are in an uptrend.' : down === known.length ? 'All timeframes are in a downtrend.' : `Mixed: ${up} up, ${down} down, ${known.length - up - down} ranging.`;
+              })()}</p></div></div>
+                {marketRegimes.some((regime) => regime.symbol === selectedPair) ? <div className="structure-list">{[...marketRegimes].filter((regime) => regime.symbol === selectedPair).sort((a, b) => ['M1', 'M5', 'M15', 'M30', 'H1', 'H4', 'D1'].indexOf(a.timeframe) - ['M1', 'M5', 'M15', 'M30', 'H1', 'H4', 'D1'].indexOf(b.timeframe)).map((regime) => <article className="structure-entry" key={regime.regime_id}><span className={`regime-badge ${regime.regime_type}`}>{regime.regime_type === 'insufficient_data' ? 'collecting history' : regime.regime_type}</span><div><strong>{regime.timeframe}</strong><span>{formatLocalTime(regime.candle_time)}{typeof regime.details.ema_distance_atr === 'number' ? ` · EMA gap ${regime.details.ema_distance_atr.toFixed(2)} ATR` : ''}</span><RegimeShiftBadge regime={regime}/></div><small>{regime.regime_type === 'insufficient_data' ? 'Need 26 candles' : `${(regime.confidence * 100).toFixed(0)}% rule score`}</small></article>)}</div> : <div className="structure-empty">{structureStatus}</div>}
+              </section>
+              <section className="panel structure-panel"><div className="panel-heading"><div><h2>Candle patterns</h2><p>{selectedPair} · {timeframe} · newest first</p></div></div>
+                {marketPatterns.some((pattern) => pattern.symbol === selectedPair && pattern.timeframe === timeframe) ? <div className="structure-list">{marketPatterns.filter((pattern) => pattern.symbol === selectedPair && pattern.timeframe === timeframe).map((pattern) => <article className="structure-entry" key={pattern.pattern_id}><span className={`direction-badge ${pattern.direction}`}>{pattern.direction}</span><div><strong>{pattern.pattern_type.replaceAll('_', ' ')}</strong><span>{formatLocalTime(pattern.candle_time)}</span><TrendContextBadge pattern={pattern}/></div><small>{(pattern.confidence * 100).toFixed(0)}% rule score</small></article>)}</div> : <div className="structure-empty">No patterns found for this pair and timeframe in the latest results.</div>}
+              </section>
+            </div>
+          </section>
+           : active === 'AI instructions' ? <section className="instruction-page">
             <section className="welcome-row"><div><div className="eyebrow"><span className="eyebrow-line"/> RULE BASED RESEARCH</div><h1>AI instructions<span className="title-dot">.</span></h1><p className="subtitle">Create simple indicator conditions for future analysis.</p></div></section>
             <section className="panel instruction-panel"><div className="panel-heading"><div><h2>Instruction repository</h2><p>Instructions are stored disabled and do not place trades.</p></div><span className="instruction-count">{instructions.length} saved</span></div>
               {instructionStatus && <p className="import-status" role="status">{instructionStatus}</p>}
@@ -475,10 +437,7 @@ function App() {
             <div className="chart-attribution"><span>Drag to pan · scroll to zoom · crosshair for candle values</span><a href="https://www.tradingview.com/" target="_blank" rel="noreferrer">Charting by TradingView</a></div>
           </section>
 
-          <div className="lower-grid"><section className="panel activity-panel"><div className="panel-heading"><div><h2>Analysis activity</h2><p>Recent checks from enabled instructions</p></div><button className="subtle-button"><span className="live-dot"/> Live</button></div>{activityEntries.length ? <div className="activity-list">{activityEntries.map((entry) => <article className="activity-entry" key={entry.log_id}><span className={`activity-mark ${entry.output.matched ? 'matched' : entry.execution_status === 'skipped' ? 'skipped' : ''}`}/><div className="activity-entry-copy"><strong>{entry.instruction_name}</strong><span>{entry.output.symbol} · {entry.output.timeframe} · {entry.output.indicator?.toUpperCase() ?? 'Indicator'} {entry.output.value == null ? 'not ready' : entry.output.value.toFixed(5)}</span><small>{entry.output.message}{entry.output.value == null ? '' : ` · ${entry.output.operator} ${entry.output.threshold}`}</small></div><div className="activity-entry-meta"><strong className={entry.output.matched ? 'matched-text' : ''}>{entry.execution_status === 'skipped' ? 'Waiting' : entry.output.matched ? 'Matched' : 'No match'}</strong><time>{new Date(entry.executed_at).toLocaleString()}</time></div></article>)}</div> : <div className="activity-empty"><div className="empty-icon"><Sparkles size={19}/></div><strong>No analysis results yet</strong><p>{activityStatus}</p><button className="outline-action" onClick={() => setActive('AI instructions')}>Review instructions <span>→</span></button></div>}</section>
-            <section className="panel readiness-panel"><div className="panel-heading"><div><h2>System readiness</h2><p>What’s connected to your workspace</p></div><button className="more-button">···</button></div><div className="readiness-list"><Readiness label="Market data" detail="PostgreSQL candles" state="Connected"/><Readiness label="Database" detail="PostgreSQL" state="Connected"/><Readiness label="Background tasks" detail={analysisStatus.last_run_at ? `Last check ${new Date(analysisStatus.last_run_at).toLocaleTimeString()}` : 'Waiting for scheduler'} state={analysisStatus.status === 'running' ? 'Running' : analysisStatus.status === 'stale' ? 'Stale' : 'Not running'}/></div><div className="readiness-foot"><BookOpen size={15}/><span>Analysis checks completed candles for enabled rules.</span><span className="arrow">→</span></div></section></div>
-          <div className="market-structure-grid"><section className="panel structure-panel"><div className="panel-heading"><div><h2>Detected candle patterns</h2><p>Simple OHLC geometry rules · newest results first</p></div></div>{marketPatterns.length ? <div className="structure-list">{marketPatterns.map((pattern) => <article className="structure-entry" key={pattern.pattern_id}><span className={`direction-badge ${pattern.direction}`}>{pattern.direction}</span><div><strong>{pattern.pattern_type.replaceAll('_', ' ')}</strong><span>{pattern.symbol} · {pattern.timeframe} · {new Date(pattern.candle_time).toLocaleString()}</span></div><small>{(pattern.confidence * 100).toFixed(0)}% rule score</small></article>)}</div> : <div className="structure-empty">No candle patterns detected yet. {structureStatus}</div>}</section>
-            <section className="panel structure-panel"><div className="panel-heading"><div><h2>Market regimes</h2><p>EMA 12/26 direction scaled by ATR 14</p></div></div>{marketRegimes.length ? <div className="structure-list">{marketRegimes.map((regime) => <article className="structure-entry" key={regime.regime_id}><span className={`regime-badge ${regime.regime_type}`}>{regime.regime_type === 'insufficient_data' ? 'collecting history' : regime.regime_type}</span><div><strong>{regime.symbol} · {regime.timeframe}</strong><span>{new Date(regime.candle_time).toLocaleString()}{typeof regime.details.ema_distance_atr === 'number' ? ` · EMA gap ${regime.details.ema_distance_atr.toFixed(2)} ATR` : ''}</span></div><small>{regime.regime_type === 'insufficient_data' ? 'Need 26 candles' : `${(regime.confidence * 100).toFixed(0)}% rule score`}</small></article>)}</div> : <div className="structure-empty">{structureStatus}</div>}</section></div>
+          
           <footer><span>FOREX-AI <i>·</i> Version 0.1</span><span>For research and simulation only <i>·</i> Not financial advice</span><span className="footer-status"><span className="live-dot"/> {apiStatus}</span></footer>
           </>}
 
@@ -560,6 +519,15 @@ const VISIBLE_CANDLES = 100;  // how many candles to show on load
 const RIGHT_OFFSET = 5;       // empty bars to the right of the newest candle
 const localTime = (seconds: number, options: Intl.DateTimeFormatOptions) =>
   new Date(seconds * 1000).toLocaleString([], options);
+
+const timeZoneLabel = new Intl.DateTimeFormat([], { timeZoneName: 'short' })
+  .formatToParts(new Date()).find((part) => part.type === 'timeZoneName')?.value ?? '';
+
+function formatLocalTime(value: string): string {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return '—';
+  return date.toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
+}
 
 function CandlestickChart({ candles, indicators, resetKey }: { candles: Candle[]; indicators: IndicatorData | null; resetKey: string }) {
   const container = useRef<HTMLDivElement>(null);

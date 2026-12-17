@@ -11,7 +11,7 @@ import os
 from datetime import datetime, timezone
 from typing import Any
 from app.paper_ai_learning import learn_from_closed_trades, load_multipliers, lookup_multiplier
-from app.currency import usd_factor
+from app.currency import usd_factor, usd_value
 from app.volume_profile import profile_features
 from sqlalchemy import Connection, text
 from app.news_context import news_features
@@ -37,6 +37,7 @@ def _config() -> dict[str, Any]:
         "max_open": int(number("PAPER_AI_MAX_OPEN", "3")), "max_bars": int(number("PAPER_AI_MAX_BARS", "48")),
         "spread_pips": number("PAPER_AI_SPREAD_PIPS", "1.0"), "quantity": number("PAPER_AI_QUANTITY", "1000"),
         "min_balance": number("PAPER_AI_MIN_BALANCE", "100"),
+        "max_pairs": int(number("PAPER_AI_MAX_PAIRS", "4")),
     }
 
 
@@ -177,8 +178,8 @@ def _close(connection: Connection, account_id: int, pair_id: int, timeframe: str
     side, entry = position["side"], float(position["entry_price"])
     direction = 1 if side == "long" else -1
     exit_price = round(level - half_spread if side == "long" else level + half_spread, 6)
-    pnl = round((exit_price - entry) * direction * float(position["quantity"])
-        * usd_factor(position["symbol"], exit_price), 2)
+    pnl = usd_value(connection, position["symbol"], (exit_price - entry) * direction * float(position["quantity"]), exit_price)
+    connection.execute(text("UPDATE simulated_positions SET pnl_usd = :pnl WHERE position_id = :position_id"), {"pnl": pnl, "position_id": position["position_id"]})
     risk = abs(entry - float(position["stop_price"]))
     r_multiple = round((exit_price - entry) * direction / risk, 3) if risk else None
     connection.execute(
@@ -209,11 +210,14 @@ def run_paper_ai(connection: Connection, pair_id: int, symbol: str, timeframe: s
         WHERE setting.enabled = TRUE ORDER BY account.account_id""")).scalars().all()
     if not accounts:
         return 0
-    wanted = {int(value) for value in connection.execute(text(
-        """SELECT account.account_id FROM paper_accounts AS account
+    default_pairs = connection.execute(text("SELECT symbol FROM currency_pairs WHERE enabled = TRUE ORDER BY symbol LIMIT :n"), {"n": int(config["max_pairs"])}).scalars().all()
+    wanted = {int(row[0]): float(row[1]) for row in connection.execute(text(
+        """SELECT account.account_id, COALESCE(setting.min_score, :default_score) FROM paper_accounts AS account
            JOIN paper_ai_settings AS setting ON setting.user_id = account.user_id
-           WHERE setting.enabled AND :timeframe = ANY(string_to_array(setting.timeframes, ','))"""),
-        {"timeframe": timeframe}).scalars()}
+           WHERE setting.enabled AND :timeframe = ANY(string_to_array(setting.timeframes, ','))
+             AND ((setting.pairs = '' AND :symbol = ANY(CAST(:defaults AS text[])))
+                  OR (setting.pairs <> '' AND :symbol = ANY(string_to_array(setting.pairs, ','))))"""),
+        {"timeframe": timeframe, "symbol": symbol, "defaults": list(default_pairs), "default_score": config["min_score"]})}
     accounts = [account for account in accounts if int(account) in wanted]
     if not accounts:
         return 0
@@ -237,6 +241,9 @@ def run_paper_ai(connection: Connection, pair_id: int, symbol: str, timeframe: s
     actions = 0
 
     for account_id in (int(a) for a in accounts):
+        threshold = wanted[account_id]  # each user picks their own
+        decision = decide(result["score"], threshold)
+        record["decision"], record["min_score"] = decision, threshold
         if connection.execute(
             text("""SELECT 1 FROM shared_ai_trade_events WHERE account_id = :account_id AND pair_id = :pair_id
                    AND timeframe = :timeframe AND candle_time = :candle_time LIMIT 1"""),

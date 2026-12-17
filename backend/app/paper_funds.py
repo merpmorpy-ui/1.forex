@@ -10,10 +10,12 @@ from typing import Any
 from sqlalchemy import Connection, text
 
 # Same conversion as app.currency.usd_factor: pairs starting with USD (USD/JPY, USD/CAD, USD/CHF) are divided by price.
-REALIZED_SQL = """SELECT COALESCE(SUM(
+REALIZED_SQL = """SELECT COALESCE(SUM(COALESCE(pnl_usd,
         (exit_price - entry_price) * CASE WHEN side = 'long' THEN 1 ELSE -1 END * quantity
-        * CASE WHEN symbol LIKE 'USD/%' THEN 1.0 / exit_price ELSE 1.0 END), 0)
+        * CASE WHEN symbol LIKE 'USD/%' THEN 1.0 / exit_price ELSE 1.0 END)), 0)
     FROM simulated_positions WHERE account_id = :account_id AND closed_at IS NOT NULL"""
+# pnl_usd is stored when the AI closes a position (it is exact for cross pairs too).
+# Older rows have no pnl_usd, so they fall back to the formula, which is exact for pairs that contain USD.
 
 
 def account_cash(connection: Connection, account_id: int) -> dict[str, float]:

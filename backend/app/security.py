@@ -10,10 +10,11 @@ from sqlalchemy import Connection, text
 
 from app.database import get_db
 
-password_hash = PasswordHash.recommended()
+password_hash = PasswordHash.recommended()  # Argon2id
 DUMMY_PASSWORD_HASH = password_hash.hash("invalid-login-check")
 bearer = HTTPBearer(auto_error=False)
 ACCESS_TOKEN_MINUTES = 30
+ISSUER = "forex-ai"
 
 
 def hash_password(password: str) -> str:
@@ -35,9 +36,9 @@ def _auth_secret() -> str:
 
 
 def create_access_token(user_id: int) -> str:
-    expires_at = datetime.now(timezone.utc) + timedelta(minutes=ACCESS_TOKEN_MINUTES)
+    now = datetime.now(timezone.utc)
     return jwt.encode(
-        {"sub": str(user_id), "exp": expires_at},
+        {"sub": str(user_id), "iat": int(now.timestamp()), "exp": now + timedelta(minutes=ACCESS_TOKEN_MINUTES), "iss": ISSUER},
         _auth_secret(),
         algorithm="HS256",
     )
@@ -60,22 +61,29 @@ def get_current_user(
             credentials.credentials,
             _auth_secret(),
             algorithms=["HS256"],
-            options={"require": ["sub", "exp"]},
+            issuer=ISSUER,
+            options={"require": ["sub", "exp", "iat", "iss"]},
         )
         user_id = int(claims["sub"])
+        issued_at = int(claims["iat"])
     except (jwt.InvalidTokenError, KeyError, TypeError, ValueError) as exc:
         raise unauthorized from exc
 
     user = connection.execute(
         text(
-            """SELECT user_id, username, role, is_active
+            """SELECT user_id, username, role, is_active, password_changed_at
                FROM users WHERE user_id = :user_id"""
         ),
         {"user_id": user_id},
     ).mappings().one_or_none()
     if user is None or not user["is_active"]:
         raise unauthorized
-    return dict(user)
+    changed = user["password_changed_at"]
+    if changed is not None and issued_at < int(changed.timestamp()):
+        raise unauthorized  # the password changed after this token was issued, so the old sessions end
+    result = dict(user)
+    result.pop("password_changed_at", None)
+    return result
 
 
 def require_admin(

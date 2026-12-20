@@ -1,7 +1,7 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { CollapsibleList } from './ui';
 
-const apiBase = 'http://127.0.0.1:8000';
+const apiBase = ((import.meta.env.VITE_API_BASE as string | undefined) ?? 'http://127.0.0.1:8000').replace(/\/+$/, '');
 
 type Props = { session: { access_token: string; role: string }; refreshKey: number };
 type Position = {

@@ -26,7 +26,9 @@ from app.security import (
     require_admin,
     verify_password,
 )
-from app.currency import usd_factor
+from app.currency import is_cross, quote_usd_rate, usd_factor
+from app.auth_routes import admin_router, router as auth_router
+from app.web_security import api_docs_settings, install as install_web_security
 from app.paper_ai import STRATEGY_VERSION, _config as paper_ai_config
 from app.news_context import news_features
 from app.paper_ai import WEIGHTS, _load_features, decide, score_setup
@@ -53,15 +55,20 @@ async def lifespan(_: FastAPI):
     stop.set()
 
 
-app = FastAPI(title="FOREX-AI API", version="0.1.0", lifespan=lifespan)
+app = FastAPI(title="FOREX-AI API", version="0.1.0", lifespan=lifespan, **api_docs_settings())
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[origin.strip() for origin in os.getenv("CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173").split(",") if origin.strip()],
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
+    allow_headers=["Authorization", "Content-Type"],
 )
+
+
+install_web_security(app)
+app.include_router(auth_router)
+app.include_router(admin_router)
 
 
 class LoginRequest(BaseModel):
@@ -103,6 +110,9 @@ class InstructionUpdate(InstructionCreate):
 class PaperAiUpdate(BaseModel):
     enabled: bool | None = None
     timeframes: list[Literal["M15", "M30", "H1", "H4", "D1"]] | None = Field(default=None, max_length=5)
+    min_score: float | None = Field(default=None, ge=0.5, le=3.0, allow_inf_nan=False)
+    pairs: list[str] | None = Field(default=None, max_length=12)
+
 
 class EventCreate(BaseModel):
     currency: str = Field(pattern=r"^[A-Z]{3}$")
@@ -135,14 +145,26 @@ class BacktestRequest(BaseModel):
     limit: int = Field(default=5000, ge=100, le=20000)
 
 
-def paper_position_payload(row: object) -> dict[str, object]:
+def paper_position_payload(row: object, rates: dict[str, float | None] | None = None) -> dict[str, object]:
     position = dict(row)
     entry = float(position["entry_price"])
     mark = float(position["mark_price"])
     quantity = float(position["quantity"])
     direction = 1 if position["side"] == "long" else -1
-    position["unrealized_pnl"] = round((mark - entry) * quantity * direction * usd_factor(position["symbol"], mark), 2) if position["closed_at"] is None else 0.0
-    position["realized_pnl"] = round((float(position["exit_price"]) - entry) * quantity * direction * usd_factor(position["symbol"], float(position["exit_price"])), 2) if position["exit_price"] is not None else None
+    symbol = str(position["symbol"])
+    if is_cross(symbol):  # profit is in the quote currency, so it needs that currency's dollar rate
+        rate = (rates or {}).get(symbol.partition("/")[2])
+        convert = (lambda price: rate) if rate else (lambda price: 0.0)  # no rate stored: show 0 rather than a wrong number
+    else:
+        convert = lambda price: usd_factor(symbol, price)
+    position["unrealized_pnl"] = round((mark - entry) * quantity * direction * convert(mark), 2) if position["closed_at"] is None else 0.0
+    if position["exit_price"] is None:
+        position["realized_pnl"] = None
+    elif position.get("pnl_usd") is not None:  # stored in dollars when the position closed
+        position["realized_pnl"] = round(float(position["pnl_usd"]), 2)
+    else:
+        position["realized_pnl"] = round((float(position["exit_price"]) - entry) * quantity * direction * usd_factor(symbol, float(position["exit_price"])), 2)
+    position.pop("pnl_usd", None)
     return position
 
 
@@ -165,33 +187,6 @@ def calculate_rsi(closes: list[float], period: int = 14) -> list[float | None]:
 @app.get("/api/health")
 def health() -> dict[str, str]:
     return {"status": "ok", "service": "FOREX-AI API", "version": "0.1.0"}
-
-
-@app.post("/api/auth/login")
-def login(
-    body: LoginRequest,
-    connection: Annotated[Connection, Depends(get_db)],
-) -> dict[str, object]:
-    user = connection.execute(
-        text(
-            """SELECT user_id, username, password_hash, role, is_active
-               FROM users WHERE username = :username"""
-        ),
-        {"username": body.username},
-    ).mappings().one_or_none()
-
-    # Verify a dummy hash for unknown usernames to reduce timing differences.
-    stored_hash = user["password_hash"] if user else DUMMY_PASSWORD_HASH
-    password_matches = verify_password(body.password, stored_hash)
-    if user is None or not user["is_active"] or not password_matches:
-        raise HTTPException(status_code=401, detail="Username or password is incorrect.")
-
-    return {
-        "access_token": create_access_token(int(user["user_id"])),
-        "token_type": "bearer",
-        "username": user["username"],
-        "role": user["role"],
-    }
 
 
 @app.get("/api/auth/me")
@@ -339,12 +334,13 @@ def analysis_regimes(
 
 @app.get("/api/analysis/assessments")
 def get_assessments(
-    _: Annotated[dict[str, object], Depends(get_current_user)],
+    current_user: Annotated[dict[str, object], Depends(get_current_user)],
     connection: Annotated[Connection, Depends(get_db)],
 ) -> dict[str, object]:
     """The AI's current view of every pair and timeframe, built with the same code the paper trader uses.
     Nothing is traded or stored here."""
     config = paper_ai_config()
+    threshold = float(connection.execute(text("SELECT COALESCE((SELECT min_score FROM paper_ai_settings WHERE user_id = :user_id), :default)"), {"user_id": int(current_user["user_id"]), "default": config["min_score"]}).scalar_one())
     stats = load_stats(connection)
     multipliers = multipliers_from_stats(stats)
     pairs = connection.execute(text("SELECT pair_id, symbol FROM currency_pairs WHERE enabled = TRUE ORDER BY symbol")).mappings().all()
@@ -372,8 +368,8 @@ def get_assessments(
             result = score_setup(features, WEIGHTS, multipliers)
             assessments.append({
                 "symbol": pair["symbol"], "timeframe": timeframe, "candle_time": candle_time, "close": series[-1]["close"],
-                "score": result["score"], "decision": decide(result["score"], config["min_score"]),
-                "min_score": config["min_score"], "components": result["components"], "multipliers": result["multipliers"],
+                "score": result["score"], "decision": decide(result["score"], threshold),
+                "min_score": threshold, "components": result["components"], "multipliers": result["multipliers"],
                 "regime": features["regime"], "regime_shift": features["regime_shift"], "higher_regime": features["higher_regime"],
                 "higher_timeframe": features["higher_timeframe"], "patterns": features["patterns"], "rsi14": features["rsi14"],
                 "vp": features["vp"], "vp_position": features["vp_position"], "news_bias": features["news_bias"],
@@ -515,7 +511,7 @@ def get_paper_account(
     account = connection.execute(text("SELECT account_id, starting_balance, created_at FROM paper_accounts WHERE user_id = :user_id"), {"user_id": user_id}).mappings().one()
     rows = connection.execute(text("""SELECT position.position_id, position.symbol, position.side, position.quantity,
                 position.entry_price, position.exit_price, position.opened_at, position.closed_at,
-                position.opened_by, position.timeframe, position.stop_price, position.target_price, position.exit_reason,
+                position.opened_by, position.timeframe, position.stop_price, position.target_price, position.exit_reason, position.pnl_usd,
                 COALESCE(position.exit_price, latest.close, position.entry_price) AS mark_price
             FROM simulated_positions AS position
             LEFT JOIN LATERAL (
@@ -525,7 +521,9 @@ def get_paper_account(
             ) AS latest ON TRUE
             WHERE position.account_id = :account_id ORDER BY (position.closed_at IS NULL) DESC, position.opened_at DESC LIMIT 200"""), {"account_id": account["account_id"]}).mappings()
 
-    positions = [paper_position_payload(row) for row in rows]
+    rows = list(rows)
+    rates = {quote: quote_usd_rate(connection, quote) for quote in {split_symbol(row["symbol"])[1] for row in rows if row["closed_at"] is None and is_cross(row["symbol"])}}
+    positions = [paper_position_payload(row, rates) for row in rows]
     unrealized = sum(float(item["unrealized_pnl"] or 0) for item in positions if item["closed_at"] is None)
     account_id = int(account["account_id"])
     cash = account_cash(connection, account_id)  # counts every closed position, not just the 200 shown
@@ -568,39 +566,69 @@ def ai_decision_payload(row: object) -> dict[str, object]:
 
 @app.get("/api/simulation/ai")
 def get_paper_ai(current_user: Annotated[dict[str, object], Depends(get_current_user)], connection: Annotated[Connection, Depends(get_db)]) -> dict[str, object]:
-    setting = connection.execute(text("SELECT enabled, timeframes FROM paper_ai_settings WHERE user_id = :user_id"), {"user_id": int(current_user["user_id"])}).mappings().one_or_none()
-    available = paper_ai_config()["timeframes"]
+    config = paper_ai_config()
+    user_id = int(current_user["user_id"])
+    setting = connection.execute(text("SELECT enabled, timeframes, min_score, pairs FROM paper_ai_settings WHERE user_id = :user_id"), {"user_id": user_id}).mappings().one_or_none()
+    available = config["timeframes"]
     saved = str(setting["timeframes"]).split(",") if setting else available
+    watched = list(connection.execute(text("SELECT symbol FROM currency_pairs WHERE enabled = TRUE ORDER BY symbol")).scalars())
+    max_pairs = int(config["max_pairs"])
+    custom = bool(setting and setting["pairs"])
+    chosen = [symbol for symbol in str(setting["pairs"]).split(",") if symbol in watched] if custom else watched[:max_pairs]
     pool = connection.execute(text("""SELECT COUNT(*) AS observations,
-        COALESCE(AVG(CASE WHEN outcome_pnl > 0 THEN 1.0 ELSE 0.0 END), 0) AS win_rate,
-        COALESCE(SUM(outcome_pnl), 0) AS net_pnl FROM shared_ai_trade_events WHERE outcome_pnl IS NOT NULL""")).mappings().one()
+        COALESCE(AVG(CASE WHEN outcome_pnl > 0 THEN 1.0 ELSE 0.0 END), 0) AS win_rate
+        FROM shared_ai_trade_events WHERE outcome_pnl IS NOT NULL""")).mappings().one()
+    own = connection.execute(text("""SELECT COALESCE(SUM(event.outcome_pnl), 0) FROM shared_ai_trade_events AS event
+        JOIN paper_accounts AS account ON account.account_id = event.account_id
+        WHERE account.user_id = :user_id AND event.outcome_pnl IS NOT NULL"""), {"user_id": user_id}).scalar_one()
     return {"enabled": bool(setting and setting["enabled"]), "timeframes": [tf for tf in available if tf in saved],
             "available_timeframes": available,
+            "min_score": float(setting["min_score"]) if setting and setting["min_score"] is not None else float(config["min_score"]),
+            "default_min_score": float(config["min_score"]), "pairs": chosen, "pairs_custom": custom,
+            "max_pairs": max_pairs, "watched_pairs": watched,
+            # Only anonymous totals are pooled across users. The money shown is this user's own.
             "shared_learning": {"observations": int(pool["observations"]), "win_rate": round(float(pool["win_rate"]) * 100, 2),
-                                "net_pnl": round(float(pool["net_pnl"]), 2), "strategy_version": STRATEGY_VERSION}}
+                                "net_pnl": round(float(own), 2), "strategy_version": STRATEGY_VERSION}}
 
 
 @app.put("/api/simulation/ai")
-def set_paper_ai(body: PaperAiUpdate, current_user: Annotated[dict[str, object], Depends(require_data_editor)], connection: Annotated[Connection, Depends(get_db)]) -> dict[str, object]:
-    if body.enabled is None and body.timeframes is None:
-        raise HTTPException(status_code=422, detail="Send enabled, timeframes, or both.")
-    available = paper_ai_config()["timeframes"]
+def set_paper_ai(body: PaperAiUpdate, current_user: Annotated[dict[str, object], Depends(get_current_user)], connection: Annotated[Connection, Depends(get_db)]) -> dict[str, object]:
+    if body.enabled is None and body.timeframes is None and body.min_score is None and body.pairs is None:
+        raise HTTPException(status_code=422, detail="Send at least one setting to change.")
+    config = paper_ai_config()
+    available = config["timeframes"]
     chosen = None
     if body.timeframes is not None:
         chosen = [tf for tf in available if tf in body.timeframes]
         if not chosen or len(chosen) != len(set(body.timeframes)):
             raise HTTPException(status_code=422, detail=f"Choose at least one of: {', '.join(available)}.")
+    chosen_pairs = None
+    if body.pairs is not None:
+        watched = set(connection.execute(text("SELECT symbol FROM currency_pairs WHERE enabled = TRUE")).scalars())
+        wanted = list(dict.fromkeys(symbol.strip().upper() for symbol in body.pairs))
+        not_watched = [symbol for symbol in wanted if symbol not in watched]
+        if not_watched:
+            raise HTTPException(status_code=422, detail=f"These pairs are not watched yet: {', '.join(not_watched)}. An administrator can add them in Settings.")
+        if not 1 <= len(wanted) <= int(config["max_pairs"]):
+            raise HTTPException(status_code=422, detail=f"Choose between 1 and {int(config['max_pairs'])} pairs so the AI stays focused.")
+        chosen_pairs = ",".join(sorted(wanted))
+    score = None if body.min_score is None else round(round(body.min_score * 20) / 20, 2)  # steps of 0.05
     user_id = int(current_user["user_id"])
     connection.execute(text("INSERT INTO paper_accounts (user_id) VALUES (:user_id) ON CONFLICT (user_id) DO NOTHING"), {"user_id": user_id})
-    row = connection.execute(text("""INSERT INTO paper_ai_settings (user_id, enabled, timeframes, updated_at)
-        VALUES (:user_id, COALESCE(CAST(:enabled AS boolean), FALSE), COALESCE(CAST(:timeframes AS text), :default_timeframes), now())
+    row = connection.execute(text("""INSERT INTO paper_ai_settings (user_id, enabled, timeframes, min_score, pairs, updated_at)
+        VALUES (:user_id, COALESCE(CAST(:enabled AS boolean), FALSE), COALESCE(CAST(:timeframes AS text), :default_timeframes),
+                CAST(:min_score AS numeric), COALESCE(CAST(:pairs AS text), ''), now())
         ON CONFLICT (user_id) DO UPDATE SET enabled = COALESCE(CAST(:enabled AS boolean), paper_ai_settings.enabled),
-            timeframes = COALESCE(CAST(:timeframes AS text), paper_ai_settings.timeframes), updated_at = now()
-        RETURNING enabled, timeframes"""),
+            timeframes = COALESCE(CAST(:timeframes AS text), paper_ai_settings.timeframes),
+            min_score = COALESCE(CAST(:min_score AS numeric), paper_ai_settings.min_score),
+            pairs = COALESCE(CAST(:pairs AS text), paper_ai_settings.pairs), updated_at = now()
+        RETURNING enabled, timeframes, min_score, pairs"""),
         {"user_id": user_id, "enabled": body.enabled, "timeframes": ",".join(chosen) if chosen else None,
-         "default_timeframes": ",".join(available)}).mappings().one()
+         "default_timeframes": ",".join(available), "min_score": score, "pairs": chosen_pairs}).mappings().one()
     connection.commit()
-    return {"enabled": bool(row["enabled"]), "timeframes": [tf for tf in available if tf in str(row["timeframes"]).split(",")]}
+    return {"enabled": bool(row["enabled"]), "timeframes": [tf for tf in available if tf in str(row["timeframes"]).split(",")],
+            "min_score": float(row["min_score"]) if row["min_score"] is not None else float(config["min_score"]),
+            "pairs": [symbol for symbol in str(row["pairs"]).split(",") if symbol]}
 
 
 @app.get("/api/simulation/ai/decisions")
@@ -623,35 +651,34 @@ def get_ai_decisions(
 
 @app.get("/api/simulation/ai/performance")
 def get_ai_performance(
-    _: Annotated[dict[str, object], Depends(get_current_user)],
+    current_user: Annotated[dict[str, object], Depends(get_current_user)],
     connection: Annotated[Connection, Depends(get_db)],
 ) -> dict[str, list[dict[str, object]]]:
-    # Closed trades of the scored strategies. Accounts that took the same signal count once.
+    # Only this user's own closed trades of the scored strategies. Other users' results are never shown.
     trades = """WITH trades AS (
-        SELECT DISTINCT ON (event.pair_id, event.timeframe, event.candle_time, event.action)
-               event.timeframe, event.action, event.features, event.outcome_pnl,
+        SELECT event.timeframe, event.action, event.features, event.outcome_pnl,
                (event.features->>'r_multiple')::numeric AS r
         FROM shared_ai_trade_events AS event
-        WHERE event.action IN ('open_long', 'open_short') AND event.strategy_version LIKE 'scored-%'
-          AND event.features->>'r_multiple' IS NOT NULL
-        ORDER BY event.pair_id, event.timeframe, event.candle_time, event.action, event.event_id)"""
+        JOIN paper_accounts AS account ON account.account_id = event.account_id
+        WHERE account.user_id = :user_id AND event.action IN ('open_long', 'open_short')
+          AND event.strategy_version LIKE 'scored-%' AND event.features->>'r_multiple' IS NOT NULL)"""
     stats = """COUNT(*) AS trades, AVG(CASE WHEN r > 0 THEN 1.0 ELSE 0.0 END) AS win_rate,
                AVG(r) AS avg_r, COALESCE(SUM(outcome_pnl), 0) AS net_pnl"""
+    params = {"user_id": int(current_user["user_id"])}
 
     def shape(rows: object) -> list[dict[str, object]]:
         return [{"label": row["label"], "trades": int(row["trades"]), "win_rate": round(float(row["win_rate"]) * 100, 1),
                  "avg_r": round(float(row["avg_r"]), 3), "net_pnl": round(float(row["net_pnl"]), 2)} for row in rows]
 
-    by_timeframe = connection.execute(text(f"{trades} SELECT timeframe AS label, {stats} FROM trades GROUP BY timeframe ORDER BY timeframe")).mappings().all()
-    by_exit = connection.execute(text(f"{trades} SELECT COALESCE(features->>'exit_reason', 'unknown') AS label, {stats} FROM trades GROUP BY 1 ORDER BY 2 DESC")).mappings().all()
+    by_timeframe = connection.execute(text(f"{trades} SELECT timeframe AS label, {stats} FROM trades GROUP BY timeframe ORDER BY timeframe"), params).mappings().all()
+    by_exit = connection.execute(text(f"{trades} SELECT COALESCE(features->>'exit_reason', 'unknown') AS label, {stats} FROM trades GROUP BY 1 ORDER BY 2 DESC"), params).mappings().all()
     by_signal = connection.execute(text(f"""{trades}
         SELECT component.key AS label, {stats}
         FROM trades, LATERAL jsonb_each_text(trades.features->'components') AS component(key, value)
         WHERE (component.value::numeric > 0 AND trades.action = 'open_long')
            OR (component.value::numeric < 0 AND trades.action = 'open_short')
-        GROUP BY component.key ORDER BY 2 DESC""")).mappings().all()
+        GROUP BY component.key ORDER BY 2 DESC"""), params).mappings().all()
     return {"by_timeframe": shape(by_timeframe), "by_signal": shape(by_signal), "by_exit": shape(by_exit)}
-
 
 
 @app.get("/api/simulation/backtests")
@@ -666,7 +693,7 @@ def list_backtests(
 @app.post("/api/simulation/backtests", status_code=201)
 def run_backtest(
     body: BacktestRequest,
-    current_user: Annotated[dict[str, object], Depends(require_data_editor)],
+    current_user: Annotated[dict[str, object], Depends(get_current_user)],
     connection: Annotated[Connection, Depends(get_db)],
 ) -> dict[str, object]:
     candles = connection.execute(text("""SELECT candle.candle_time, candle.open, candle.high, candle.low, candle.close
@@ -680,7 +707,10 @@ def run_backtest(
     rsi = calculate_rsi(closes)
     pip = 0.01 if body.symbol.endswith("JPY") else 0.0001
     cost = (body.spread_pips + body.slippage_pips) * pip
-    usd = lambda price: usd_factor(body.symbol, price)
+    cross_rate = quote_usd_rate(connection, split_symbol(body.symbol)[1]) if is_cross(body.symbol) else None
+    if is_cross(body.symbol) and cross_rate is None:
+        raise HTTPException(status_code=422, detail="Watch the pair that converts this currency to dollars first.")
+    usd = lambda price: cross_rate if cross_rate is not None else usd_factor(body.symbol, price)
     position: str | None = None
     entry = 0.0
     entry_index = 0
@@ -991,13 +1021,13 @@ async def import_market_csv(
 
 
 @app.get("/api/health/database")
-def database_health(connection: Annotated[Connection, Depends(get_db)]) -> dict[str, str]:
+def database_health(_: Annotated[dict[str, object], Depends(require_admin)], connection: Annotated[Connection, Depends(get_db)]) -> dict[str, str]:
     connection.execute(text("SELECT 1"))
     return {"status": "ok", "database": "connected"}
 
 @app.get("/api/system/sources")
 def system_sources(
-    _: Annotated[dict[str, object], Depends(get_current_user)],
+    _: Annotated[dict[str, object], Depends(require_admin)],
     connection: Annotated[Connection, Depends(get_db)],
 ) -> dict[str, object]:
     def configured(*names: str) -> bool:
@@ -1034,7 +1064,7 @@ def system_sources(
 @app.post("/api/simulation/deposit", status_code=201)
 def deposit_paper_funds(
     body: DepositRequest,
-    current_user: Annotated[dict[str, object], Depends(require_data_editor)],
+    current_user: Annotated[dict[str, object], Depends(get_current_user)],
     connection: Annotated[Connection, Depends(get_db)],
 ) -> dict[str, float]:
     user_id = int(current_user["user_id"])
@@ -1048,7 +1078,7 @@ def deposit_paper_funds(
 @app.put("/api/simulation/account/auto-topup")
 def set_auto_topup(
     body: AutoTopupRequest,
-    current_user: Annotated[dict[str, object], Depends(require_data_editor)],
+    current_user: Annotated[dict[str, object], Depends(get_current_user)],
     connection: Annotated[Connection, Depends(get_db)],
 ) -> dict[str, object]:
     minimum = float(paper_ai_config()["min_balance"])
@@ -1088,6 +1118,9 @@ def set_catalog_pair(
     if symbol not in BY_SYMBOL:
         raise HTTPException(status_code=404, detail="That pair is not in the supported list.")
     if body.enabled:
+        needed = BY_SYMBOL[symbol].get("requires")
+        if needed and not connection.execute(text("SELECT 1 FROM currency_pairs WHERE symbol = :symbol AND enabled = TRUE"), {"symbol": needed}).first():
+            raise HTTPException(status_code=409, detail=f"Watch {needed} first. It is needed to show {symbol} profit in dollars.")
         try:  # only enable a pair the data provider can actually supply
             with BiquoteProvider() as provider:
                 provider.fetch_candles(symbol, "H1", 2)
@@ -1098,6 +1131,11 @@ def set_catalog_pair(
             VALUES (:symbol, :base, :quote, TRUE) ON CONFLICT (symbol) DO UPDATE SET enabled = TRUE"""),
             {"symbol": symbol, "base": base, "quote": quote})
     else:
+        dependents = [item["symbol"] for item in CATALOG if item.get("requires") == symbol]
+        if dependents:
+            active = connection.execute(text("SELECT symbol FROM currency_pairs WHERE enabled = TRUE AND symbol = ANY(CAST(:dependents AS text[]))"), {"dependents": dependents}).scalars().all()
+            if active:
+                raise HTTPException(status_code=409, detail=f"{', '.join(active)} needs {symbol} to show profit in dollars. Stop watching it first.")
         open_positions = connection.execute(text("SELECT COUNT(*) FROM simulated_positions WHERE symbol = :symbol AND closed_at IS NULL"), {"symbol": symbol}).scalar_one()
         if int(open_positions):
             raise HTTPException(status_code=409, detail=f"{symbol} has open paper positions. Let them close first.")
@@ -1108,4 +1146,3 @@ def set_catalog_pair(
         connection.execute(text("UPDATE currency_pairs SET enabled = FALSE WHERE symbol = :symbol"), {"symbol": symbol})
     connection.commit()
     return {"symbol": symbol, "enabled": body.enabled}
-

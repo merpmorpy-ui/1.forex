@@ -34,6 +34,16 @@ const sections: Section[] = [
     ],
   },
   {
+    heading: 'Privacy and security',
+    intro: 'What the system keeps, and how to check that your own setup is safe before going online.',
+    blocks: [
+      { title: 'What is stored about a user', note: 'A username and a hashed password. No email, name or phone number. Each user\u2019s paper account, decisions, deposits and backtests are visible only to that user, and deleting an account in Settings removes all of them.', lines: [] },
+      { title: 'Check your setup', note: 'Run from backend. Every line must say ok or WARN you understand. Needs the live settings, so run it on the server too.', lines: ['python -m app.security_selfcheck', 'python test_security_basics.py'] },
+      { title: 'Check the libraries (needs internet)', note: 'Report known vulnerabilities in the packages you use. Run before every deployment.', lines: ['pip install pip-audit bandit', 'pip-audit -r requirements.txt', 'bandit -r app', 'cd ..\\frontend', 'npm audit --omit=dev'] },
+      { title: 'Settings that protect the live server', note: 'Set these on the host, never in the repository.', lines: ['PRODUCTION=1', 'TRUST_PROXY=1', 'SIGNUP_ENABLED=1', 'MAX_USERS=200', 'PAPER_AI_MAX_PAIRS=4'] },
+    ],
+  },
+  {
     heading: 'When something goes wrong',
     intro: 'The usual causes and fixes.',
     blocks: [

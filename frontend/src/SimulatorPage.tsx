@@ -2,7 +2,6 @@ import { useEffect, useState, type FormEvent } from 'react';
 import { CollapsibleList } from './ui';
 
 const apiBase = 'http://127.0.0.1:8000';
-const canEditRoles = ['admin', 'researcher'];
 
 type Props = { session: { access_token: string; role: string }; refreshKey: number };
 type Position = {
@@ -63,7 +62,7 @@ export default function SimulatorPage({ session, refreshKey }: Props) {
   const [addAmount, setAddAmount] = useState('1000');
   const [topupForm, setTopupForm] = useState({ enabled: false, below: '1000', to: '10000', limit: '3' });
   const [backtestForm, setBacktestForm] = useState({ symbol: 'EUR/USD', timeframe: 'H1', oversold: '30', overbought: '70', quantity: '1000', spread_pips: '1', slippage_pips: '0.2', limit: '5000' });
-  const canEdit = canEditRoles.includes(session.role);
+  const canEdit = true;  // everyone controls their own paper account
 
   async function request(path: string, method = 'GET', body?: object) {
     const response = await fetch(`${apiBase}${path}`, {
@@ -178,7 +177,7 @@ export default function SimulatorPage({ session, refreshKey }: Props) {
         <span>{ai.available_timeframes.length ? ai.available_timeframes.map((timeframe) => <label key={timeframe} style={{ marginRight: 16 }}><input type="checkbox" checked={ai.timeframes.includes(timeframe)} disabled={!canEdit} onChange={() => toggleTimeframe(timeframe)}/> {timeframe}</label>) : 'No timeframes are configured on the server.'}</span>
         <small>Only timeframes the server analyses can be chosen (PAPER_AI_TIMEFRAMES).</small>
       </div>
-      <div className="sim-learning-copy"><strong>Shared learning pool</strong><span>{ai.shared_learning.observations} closed trade outcomes · {ai.shared_learning.win_rate}% winning · net P&amp;L ${ai.shared_learning.net_pnl.toFixed(2)} across participating accounts</span><small>Signal weights adapt from closed trades. Weights learned from replayed history are only used if they pass a walk-forward check on data they never saw. Results are recorded for analysis and are not a prediction of future performance.</small></div>
+      <div className="sim-learning-copy"><strong>Shared learning pool</strong><span>{ai.shared_learning.observations} closed trade outcomes pooled anonymously · {ai.shared_learning.win_rate}% winning · your own net P&amp;L ${ai.shared_learning.net_pnl.toFixed(2)}</span><small>Signal weights adapt from closed trades. Weights learned from replayed history are only used if they pass a walk-forward check on data they never saw. Results are recorded for analysis and are not a prediction of future performance.</small></div>
     </section>
 
     <section className="panel instruction-panel"><div className="panel-heading"><div><h2>Paper budget</h2><p>Simulated money only. If the balance runs low, add funds or let the account refill itself.</p></div></div>

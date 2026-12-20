@@ -2,7 +2,7 @@ import { useEffect, useState, type FormEvent } from 'react';
 
 const apiBase = ((import.meta.env.VITE_API_BASE as string | undefined) ?? 'http://127.0.0.1:8000').replace(/\/+$/, '');
 
-type Session = { access_token: string; token_type: string; username: string; role: string };
+type Session = { access_token: string; token_type: string; username: string; role: 'admin' | 'researcher' | 'viewer' };
 type Props = { onLogin: (session: Session) => void };
 
 const box = { background: '#0b111a', border: '1px solid #202a36', borderRadius: 12, padding: 28, width: '100%', maxWidth: 400 } as const;
@@ -32,17 +32,19 @@ export default function AuthScreen({ onLogin }: Props) {
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setError('');
+    if (mode === 'signup' && password.length < 12) { setError('Use at least 12 characters for your password.'); return; }
     if (mode === 'signup' && password !== confirm) { setError('The two passwords are not the same.'); return; }
     setBusy(true);
     try {
       const response = await fetch(`${apiBase}/api/auth/${mode === 'login' ? 'login' : 'register'}`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: username.trim(), password }),
       });
-      const data = await response.json().catch(() => ({}));
+    const data = await response.json().catch(() => null);
       if (!response.ok) {
-        const detail = Array.isArray(data.detail) ? 'Please check the username and password format.' : data.detail;
-        throw new Error(typeof detail === 'string' ? detail : 'Something went wrong. Please try again.');
+        const detail = Array.isArray(data?.detail) ? data.detail.map((item: { msg?: string }) => item.msg).filter(Boolean).join(' ') : data?.detail;
+        throw new Error(typeof detail === 'string' && detail ? detail : 'Something went wrong. Please try again.');
       }
+      if (!data || typeof data.access_token !== 'string') throw new Error('The server sent an unexpected reply. Please try again.');
       onLogin(data as Session);
     } catch (problem) {
       setError(problem instanceof TypeError ? 'The server cannot be reached. It may be waking up, so try again in a minute.' : problem instanceof Error ? problem.message : 'Something went wrong.');

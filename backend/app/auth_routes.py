@@ -27,7 +27,7 @@ admin_router = APIRouter(prefix="/api/admin", tags=["admin"])
 
 # Only FAILURES count towards the sign-in limits, so normal use is never slowed down.
 login_by_pair = RateLimiter(5, 15 * 60)    # one address guessing one account
-login_by_user = RateLimiter(20, 15 * 60)   # many addresses guessing one account
+
 login_by_ip = RateLimiter(30, 15 * 60)     # one address guessing many accounts
 signup_by_ip = RateLimiter(5, 60 * 60)     # every attempt counts
 password_by_user = RateLimiter(5, 15 * 60)
@@ -86,6 +86,8 @@ def register(body: RegisterRequest, request: Request, connection: Annotated[Conn
     problems = password_problems(body.password, username)
     if problems:
         raise HTTPException(status_code=422, detail=" ".join(problems))
+    connection.execute(text("SELECT pg_advisory_xact_lock(727401)"))  # one sign-up at a time until this transaction ends
+    
     if int(connection.execute(text("SELECT COUNT(*) FROM users")).scalar_one()) >= int(os.getenv("MAX_USERS", "200")):
         raise HTTPException(status_code=403, detail="This workspace is full. Ask the administrator for an account.")
     try:
@@ -105,7 +107,7 @@ def register(body: RegisterRequest, request: Request, connection: Annotated[Conn
 @router.post("/login")
 def login(body: LoginRequest, request: Request, connection: Annotated[Connection, Depends(get_db)]) -> dict[str, object]:
     ip, username = client_ip(request), normalize_username(body.username)
-    keys = ((login_by_pair, f"{ip}|{username}"), (login_by_user, username), (login_by_ip, ip))
+    keys = ((login_by_pair, f"{ip}|{username}"), (login_by_ip, ip))
     wait = max(limiter.retry_after(key) for limiter, key in keys)
     if wait:
         raise _too_many(wait)
@@ -167,6 +169,7 @@ def delete_my_account(
         password_by_user.record(key)
         raise HTTPException(status_code=403, detail="That password is not correct.")
     if current_user["role"] == "admin":
+        connection.execute(text("SELECT user_id FROM users WHERE role = 'admin' AND is_active = TRUE ORDER BY user_id FOR UPDATE")).all()  # a second admin request waits here and then sees the first one's result
         others = connection.execute(text("SELECT COUNT(*) FROM users WHERE role = 'admin' AND is_active = TRUE AND user_id <> :id"), {"id": user_id}).scalar_one()
         if not int(others):
             raise HTTPException(status_code=409, detail="You are the only administrator. Make someone else an administrator first.")

@@ -2,6 +2,7 @@ import os
 from functools import lru_cache
 from pathlib import Path
 from typing import Iterator
+import logging
 
 from dotenv import load_dotenv
 from fastapi import HTTPException
@@ -10,7 +11,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.engine import Engine
 
 load_dotenv(Path(__file__).resolve().parents[1] / ".env")
-
+logger = logging.getLogger("forex_ai.db")
 
 @lru_cache(maxsize=8)
 def _engine_for(
@@ -64,6 +65,8 @@ def get_db() -> Iterator[Connection]:
         with get_engine().connect() as connection:
             yield connection
     except SQLAlchemyError as exc:
+        cause = str(getattr(exc, "orig", exc)).strip().splitlines()
+        logger.error("Database error: %s", cause[0][:300] if cause else exc.__class__.__name__)
         raise HTTPException(
             status_code=503,
             detail="PostgreSQL is unavailable. Check backend/.env, the database service, and that the schema has been applied.",

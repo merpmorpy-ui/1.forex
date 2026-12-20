@@ -2,6 +2,8 @@ import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'r
 import { Activity, ArrowDownRight, ArrowUpRight, Bell, BookOpen, ChartNoAxesCombined, ChevronDown, CircleHelp, Clock3, LayoutDashboard, LogOut, Newspaper, Settings2, ShieldCheck, SlidersHorizontal, Sparkles, WalletCards } from 'lucide-react';
 import { createChart, ColorType, CrosshairMode, CandlestickSeries, LineSeries, TickMarkType, type Time, type UTCTimestamp, type IChartApi, type ISeriesApi } from 'lightweight-charts';
 import SimulatorPage from './SimulatorPage';
+import AuthScreen from './AuthScreen';
+import PaperAiSettingsPanel from './PaperAiSettingsPanel';
 import AiAnalysisPage from './AiAnalysisPage';
 import EconomicNewsPage from './EconomicNewsPage';
 import SettingsPage from './SettingsPage';
@@ -338,7 +340,7 @@ function App() {
 
   const visibleActivity = activityEntries.filter((entry) => showNonMatching || entry.output.matched || entry.execution_status === 'failed');
 
-  if (!session) return <LoginScreen onLogin={signIn} />;
+  if (!session) return <AuthScreen onLogin={signIn} />;
 
   return (
     <div className="app-shell">
@@ -395,6 +397,7 @@ function App() {
           </section>
            : active === 'AI instructions' ? <section className="instruction-page">
             <section className="welcome-row"><div><div className="eyebrow"><span className="eyebrow-line"/> RULE BASED RESEARCH</div><h1>AI instructions<span className="title-dot">.</span></h1><p className="subtitle">Create simple indicator conditions for future analysis.</p></div></section>
+            <PaperAiSettingsPanel session={session} refreshKey={marketRefresh} />
             <section className="panel instruction-panel"><div className="panel-heading"><div><h2>Instruction repository</h2><p>Instructions are stored disabled and do not place trades.</p></div><span className="instruction-count">{instructions.length} saved</span></div>
               {instructionStatus && <p className="import-status" role="status">{instructionStatus}</p>}
               <div className="instruction-list">{instructions.length ? instructions.map((instruction) => <article className="instruction-card" key={instruction.instruction_id}><div className="instruction-card-copy"><strong>{instruction.name}</strong><span>{instruction.description || 'No description'} · Priority {instruction.priority}</span><small>When {instruction.configuration.indicator.toUpperCase()} is {instruction.configuration.operator} {instruction.configuration.threshold}</small></div><div className="instruction-state"><span className={instruction.enabled ? 'instruction-enabled' : ''}>{instruction.enabled ? 'Enabled' : 'Disabled'}</span>{['admin', 'researcher'].includes(session.role) && <button className="outline-action" onClick={() => void toggleInstruction(instruction)}>{instruction.enabled ? 'Disable' : 'Enable'}</button>}</div></article>) : <div className="instruction-empty">No instructions saved yet.</div>}</div>

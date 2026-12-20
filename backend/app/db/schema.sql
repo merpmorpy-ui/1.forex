@@ -290,3 +290,20 @@ ALTER TABLE paper_accounts ADD COLUMN IF NOT EXISTS auto_topup_below NUMERIC(18,
 ALTER TABLE paper_accounts ADD COLUMN IF NOT EXISTS auto_topup_to NUMERIC(18, 2) NOT NULL DEFAULT 10000 CHECK (auto_topup_to > 0);
 ALTER TABLE paper_accounts ADD COLUMN IF NOT EXISTS auto_topup_limit INTEGER NOT NULL DEFAULT 3 CHECK (auto_topup_limit >= 0);
 
+
+-- FOREX-AI step F: public sign-up, per-user AI threshold and pair choice, cross pair profit.
+-- Append to backend/app/db/schema.sql and apply with python -m app.apply_schema
+-- IMPORTANT: apply_schema splits the file at every semicolon, so never put a semicolon inside a comment.
+
+-- When a user last changed their password. Sign-in tokens issued before that moment stop working.
+ALTER TABLE users ADD COLUMN IF NOT EXISTS password_changed_at TIMESTAMPTZ;
+
+-- One account per username whatever the capital letters. If this line fails, two names differ only by case, so rename one of them first.
+CREATE UNIQUE INDEX IF NOT EXISTS users_username_lower_idx ON users (lower(username));
+
+-- Each user's own AI threshold (empty means use the server default) and the pairs the AI trades for them (empty means the default selection).
+ALTER TABLE paper_ai_settings ADD COLUMN IF NOT EXISTS min_score NUMERIC(4, 2) CHECK (min_score IS NULL OR (min_score >= 0.50 AND min_score <= 3.00));
+ALTER TABLE paper_ai_settings ADD COLUMN IF NOT EXISTS pairs TEXT NOT NULL DEFAULT '';
+
+-- Profit in US dollars, stored when a position closes. Needed for cross pairs such as EUR/JPY.
+ALTER TABLE simulated_positions ADD COLUMN IF NOT EXISTS pnl_usd NUMERIC(18, 4);

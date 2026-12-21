@@ -41,6 +41,12 @@ def main() -> None:
             news_interval = max(60, int(os.getenv("NEWS_POLL_SECONDS", "300")))
             last_news: float | None = None
             while True:
+                if last_news is None or time.time() - last_news >= news_interval:
+                    try:
+                        logger.info("News: %s", run_news_cycle(engine))
+                    except Exception:
+                        logger.exception("News cycle failed; analysis continues")
+                    last_news = time.time()
                 if provider is not None:
                     try:
                         # Catch up on the first pass and after the PC slept; otherwise fetch just the newest candles.
@@ -50,12 +56,7 @@ def main() -> None:
                         logger.info("Ingest: %s new candles, %s failed fetches", stored, failed)
                     except Exception:
                         logger.exception("Candle ingest failed; analysis continues on stored data")
-                if last_news is None or time.time() - last_news >= news_interval:
-                    try:
-                        logger.info("News: %s", run_news_cycle(engine))
-                    except Exception:
-                        logger.exception("News cycle failed; analysis continues")
-                    last_news = time.time()
+                
                 try:
                     result = run_analysis_cycle(connection)
                     connection.commit()

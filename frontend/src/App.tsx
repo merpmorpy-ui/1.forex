@@ -106,6 +106,33 @@ const nav = [
   { label: 'Trading simulator', icon: WalletCards }, { label: 'Economic news', icon: Newspaper },
 ];
 
+const TIMEFRAMES = ['M1', 'M5', 'M15', 'M30', 'H1', 'H4', 'D1'];
+
+function greetingFor(now: Date) {
+  const hour = now.getHours();
+  return hour < 12 ? 'Good morning' : hour < 18 ? 'Good afternoon' : 'Good evening';
+}
+
+// Forex trades from Sunday 5 pm to Friday 5 pm New York time.
+function isForexOpen(date: Date) {
+  const parts = new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', weekday: 'short', hour: 'numeric', minute: 'numeric', hour12: false }).formatToParts(date);
+  const get = (type: string) => parts.find((part) => part.type === type)?.value ?? '';
+  const day = get('weekday');
+  const minutes = (Number(get('hour')) % 24) * 60 + Number(get('minute'));
+  if (day === 'Sat') return false;
+  if (day === 'Fri') return minutes < 17 * 60;
+  if (day === 'Sun') return minutes >= 17 * 60;
+  return true;
+}
+
+function marketSession(now: Date) {
+  if (isForexOpen(now)) return { open: true, label: 'Market open', note: '' };
+  let reopen = new Date(Math.ceil(now.getTime() / 900000) * 900000);
+  for (let i = 0; i < 200 && !isForexOpen(reopen); i += 1) reopen = new Date(reopen.getTime() + 900000);
+  const when = reopen.toLocaleString([], { weekday: 'long', hour: 'numeric', minute: '2-digit' });
+  return { open: false, label: 'Market closed', note: `Forex is closed for the weekend, so no new candles are forming. It reopens ${when} your time.` };
+}
+
 function App() {
   const [apiStatus, setApiStatus] = useState('Checking API');
   const [active, setActive] = useState('Overview');
@@ -130,7 +157,13 @@ function App() {
   const [instructionStatus, setInstructionStatus] = useState('');
   const [instructionForm, setInstructionForm] = useState({ name: '', description: '', indicator: 'rsi14' as 'rsi14' | 'macd', operator: 'below' as 'below' | 'above', threshold: '30', priority: '100' });
   const [chartStatus, setChartStatus] = useState('Choose a pair to view its candles.');
-
+  const [now, setNow] = useState(() => new Date());
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(new Date()), 60000);
+    return () => window.clearInterval(timer);
+  }, []);
+  const market = marketSession(now);
+  
   useEffect(() => {
     fetch(`${apiBase}/api/health`)
       .then((res) => res.ok ? res.json() : Promise.reject())
@@ -349,12 +382,12 @@ function App() {
         <div className="workspace"><span className="workspace-dot" /> Research workspace <ChevronDown size={14} /></div>
         <div className="nav-label">WORKSPACE</div>
         <nav>{nav.map(({ label, icon: Icon }) => <button className={`nav-item ${active === label ? 'selected' : ''}`} key={label} onClick={() => setActive(label)}><Icon size={17} /><span>{label}</span>{label === 'AI instructions' && <span className="nav-count">{instructions.length}</span>}</button>)}</nav>
-        <div className="sidebar-bottom"><div className="nav-label">SYSTEM</div><div className="system-card"><div className="system-title"><span className="live-dot" /> System status <span className="operational">Ready</span></div><p>Background analysis is standing by.</p></div><button className={`nav-item ${active === 'Settings' ? 'selected' : ''}`} onClick={() => setActive('Settings')}><Settings2 size={17} /><span>Settings</span></button><button className={`nav-item ${active === 'Help' ? 'selected' : ''}`} onClick={() => setActive('Help')}><CircleHelp size={17} /><span>Help & documentation</span></button></div>
+        <div className="sidebar-bottom"><div className="nav-label">SYSTEM</div><div className="system-card"><div className="system-title"><span className="live-dot" /> System status <span className="operational">Ready</span></div><p>{analysisStatus.status === 'running' ? 'Background analysis is running.' : analysisStatus.status === 'stale' ? 'Background analysis has stopped updating.' : 'Background analysis is not running. Start the scheduler.'}</p></div><button className={`nav-item ${active === 'Settings' ? 'selected' : ''}`} onClick={() => setActive('Settings')}><Settings2 size={17} /><span>Settings</span></button><button className={`nav-item ${active === 'Help' ? 'selected' : ''}`} onClick={() => setActive('Help')}><CircleHelp size={17} /><span>Help & documentation</span></button></div>
         <div className="profile"><div className="avatar">{session.username.slice(0, 1).toUpperCase()}</div><div><strong>{session.username}</strong><small>{session.role}</small></div><button className="profile-logout" title="Sign out" onClick={signOut}><LogOut size={15}/></button></div>
       </aside>
 
       <main className="main-content">
-        <header className="topbar"><div className="breadcrumbs">Workspace <span>/</span> <strong>{active}</strong></div><div className="topbar-right"><div className="market-open"><span className="live-dot" /> Market open</div><button className="icon-button" aria-label="Notifications"><Bell size={17} /><i /></button><div className="top-divider"/><div className="date-label"><Clock3 size={15}/> {new Date().toLocaleDateString([], { weekday: 'long', day: 'numeric', month: 'short' })}</div></div></header>
+        <header className="topbar"><div className="breadcrumbs">Workspace <span>/</span> <strong>{active}</strong></div><div className="topbar-right"><h1>{greetingFor(now)}<span className="title-dot">.</span></h1><button className="icon-button" aria-label="Notifications"><Bell size={17} /><i /></button><div className="top-divider"/><div className="date-label"><Clock3 size={15}/> {new Date().toLocaleDateString([], { weekday: 'long', day: 'numeric', month: 'short' })}</div></div></header>
         <div className="page-content">
           {active === 'Trading simulator' ? <SimulatorPage session={session} refreshKey={marketRefresh} />
            : active === 'AI analysis' ? <AiAnalysisPage session={session} refreshKey={marketRefresh} />
@@ -365,7 +398,7 @@ function App() {
            
             <section className="welcome-row"><div><div className="eyebrow"><span className="eyebrow-line"/> TECHNICAL RESEARCH</div><h1>Market analysis<span className="title-dot">.</span></h1><p className="subtitle">One pair in depth: chart, indicators, candle patterns and the trend on every timeframe.</p></div></section>
             <section className="panel candle-panel">
-              <div className="panel-heading"><div><h2>{selectedPair || 'Choose a pair'} · {timeframe}</h2><p>{chartStatus}</p></div><div className="chart-controls"><label htmlFor="analysis-pair">Pair</label><select id="analysis-pair" className="timeframe-picker" value={selectedPair} onChange={(event) => setSelectedPair(event.target.value)} disabled={!pairs.length}>{pairs.map((pair) => <option key={pair.symbol} value={pair.symbol}>{pair.symbol}</option>)}</select><label htmlFor="analysis-timeframe">Timeframe</label><select id="analysis-timeframe" className="timeframe-picker" value={timeframe} onChange={(event) => setTimeframe(event.target.value)}>{['M1', 'M15', 'M30', 'H1', 'H4', 'D1'].map((item) => <option key={item}>{item}</option>)}</select></div></div>
+              <div className="panel-heading"><div><h2>{selectedPair || 'Choose a pair'} · {timeframe}</h2><p>{chartStatus}</p></div><div className="chart-controls"><label htmlFor="analysis-pair">Pair</label><select id="analysis-pair" className="timeframe-picker" value={selectedPair} onChange={(event) => setSelectedPair(event.target.value)} disabled={!pairs.length}>{pairs.map((pair) => <option key={pair.symbol} value={pair.symbol}>{pair.symbol}</option>)}</select><label htmlFor="analysis-timeframe">Timeframe</label><select id="analysis-timeframe" className="timeframe-picker" value={timeframe} onChange={(event) => setTimeframe(event.target.value)}>{TIMEFRAMES.map((item) => <option key={item}>{item}</option>)}</select></div></div>
               {candles.length ? <CandlestickChart candles={candles} indicators={indicators} resetKey={`${selectedPair}-${timeframe}`} /> : <div className="candle-empty"><Activity size={20}/><strong>No candles to display</strong><span>{chartStatus}</span></div>}
               <section className="indicator-panel" aria-label="Core technical indicators">
                 <div className="indicator-heading"><strong>Core technical indicators</strong><span>Calculated from completed {timeframe} candles</span></div>
@@ -406,11 +439,12 @@ function App() {
               <form className="instruction-form" onSubmit={saveInstruction}><label>Name<input required minLength={3} maxLength={120} value={instructionForm.name} onChange={(event) => setInstructionForm({ ...instructionForm, name: event.target.value })}/></label><label>Description<input maxLength={1000} value={instructionForm.description} onChange={(event) => setInstructionForm({ ...instructionForm, description: event.target.value })}/></label><label>Indicator<select value={instructionForm.indicator} onChange={(event) => setInstructionForm({ ...instructionForm, indicator: event.target.value as 'rsi14' | 'macd' })}><option value="rsi14">RSI · 14</option><option value="macd">MACD · 12/26/9</option></select></label><label>Condition<select value={instructionForm.operator} onChange={(event) => setInstructionForm({ ...instructionForm, operator: event.target.value as 'below' | 'above' })}><option value="below">Below</option><option value="above">Above</option></select></label><label>Threshold<input type="number" step="any" required min={instructionForm.indicator === 'rsi14' ? 0 : -1000} max={instructionForm.indicator === 'rsi14' ? 100 : 1000} value={instructionForm.threshold} onChange={(event) => setInstructionForm({ ...instructionForm, threshold: event.target.value })}/></label><label>Priority<input type="number" min="0" max="10000" value={instructionForm.priority} onChange={(event) => setInstructionForm({ ...instructionForm, priority: event.target.value })}/></label><button className="login-submit" type="submit">Save instruction <span>→</span></button></form>
             </section>}
           </section> : <>
-          <section className="welcome-row"><div><div className="eyebrow"><span className="eyebrow-line"/> YOUR MARKET AT A GLANCE</div><h1>Good evening<span className="title-dot">.</span></h1><p className="subtitle">A clear view of the market, with your analysis in one place.</p></div><button className="period-button">Today <ChevronDown size={15}/></button></section>
+          <section className="welcome-row"><div><div className="eyebrow"><span className="eyebrow-line"/> YOUR MARKET AT A GLANCE</div><h1>{greetingFor(now)}<span className="title-dot">.</span></h1><p className="subtitle">A clear view of the market, with your analysis in one place.</p></div><button className="period-button">Today <ChevronDown size={15}/></button></section>
 
           <section className="status-banner"><div className="banner-icon"><ShieldCheck size={18}/></div><div className="banner-copy"><strong>Your research workspace is ready</strong><span>Connect a data source when you’re ready to start collecting market data.</span></div><span className={`api-pill ${apiStatus === 'API connected' ? 'connected' : ''}`}><span className="live-dot"/>{apiStatus}</span><button className="banner-action" onClick={() => setActive('Settings')}>Configure sources <span>↗</span></button></section>
+                    {!market.open && <section className="status-banner market-closed-banner"><div className="banner-icon"><Clock3 size={18}/></div><div className="banner-copy"><strong>Market closed</strong><span>{market.note}</span></div></section>}
 
-          <div className="section-heading"><div><h2>Market overview</h2><p>{marketStatus}</p>{importStatus && <p className="import-status" role="status">{importStatus}</p>}</div><div className="section-actions"><select className="timeframe-picker" value={timeframe} onChange={(event) => setTimeframe(event.target.value)} aria-label="Candle timeframe"><option>M1</option><option>M15</option><option>M30</option><option>H1</option><option>H4</option><option>D1</option></select>{['admin', 'researcher'].includes(session.role) && <label className="import-button">Import CSV<input type="file" accept=".csv,text/csv" onChange={importCsv}/></label>}<button className="text-action" onClick={() => setActive('Market analysis')}>View analysis <span>→</span></button></div></div>
+          <div className="section-heading"><div><h2>Market overview</h2><p>{marketStatus}</p>{importStatus && <p className="import-status" role="status">{importStatus}</p>}</div><div className="section-actions"><select className="timeframe-picker" value={timeframe} onChange={(event) => setTimeframe(event.target.value)} aria-label="Candle timeframe">{TIMEFRAMES.map((item) => <option key={item}>{item}</option>)}</select>{['admin', 'researcher'].includes(session.role) && <label className="import-button">Import CSV<input type="file" accept=".csv,text/csv" onChange={importCsv}/></label>}<button className="text-action" onClick={() => setActive('Market analysis')}>View analysis <span>→</span></button></div></div>
           <section className="pair-grid">{pairs.map((pair) => {
             const direction = pair.change_percent === null ? 'neutral' : pair.change_percent >= 0 ? 'up' : 'down';
             const symbol = pair.symbol.replace('/', ' / ');
@@ -504,7 +538,7 @@ function IndicatorValue({ label, value, detail }: { label: string; value: string
 }
 
 function MiniChart({ values, chartId }: { values: number[]; chartId: string }) {
-  if (values.length < 2) return <div className="mini-chart chart-empty">Waiting for completed candles</div>;
+  if (values.length < 2) return <div className="mini-chart chart-empty">No candles stored yet</div>;
   const min = Math.min(...values);
   const range = Math.max(...values) - min || 1;
   const points = values.map((value, index) => {

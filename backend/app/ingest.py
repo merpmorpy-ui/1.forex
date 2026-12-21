@@ -20,7 +20,7 @@ from app.data_sources.forex.biquote import BIQUOTE_INTERVALS, BiquoteApiError, B
 logger = logging.getLogger("forex_ai.ingest")
 SOURCE_NAME = "biquote_public"
 TIMEFRAME_MINUTES = {"M1": 1, "M5": 5, "M15": 15, "M30": 30, "H1": 60, "H4": 240, "D1": 1440, "W1": 10080, "MN1": 43200}
-DASHBOARD_TIMEFRAMES = "M1,M15,M30,H1,H4,D1"  # the options in the dashboard's timeframe selector
+DASHBOARD_TIMEFRAMES = "M1,M5,M15,M30,H1,H4,D1"  # the options in the dashboard's timeframe selector
 _warned: set[str] = set()
 _last_fetch: dict[tuple[str, str], float] = {}
 
@@ -103,3 +103,33 @@ def ingest_latest(engine: Engine, provider: BiquoteProvider, catch_up: bool = Fa
                 stored += result.rowcount or 0
             time.sleep(0.2)  # be polite to the public API
     return stored, failures
+
+def backfill_pair(connection, provider: BiquoteProvider, symbol: str) -> int:
+    """Load history for one pair on every ingest timeframe right now (used when a pair becomes watched)."""
+    initial = min(1000, max(2, int(os.getenv("INGEST_INITIAL_COUNT", "500"))))
+    connection.execute(
+        text("""INSERT INTO data_sources (source_name, source_type) VALUES (:name, 'forex_api')
+               ON CONFLICT (source_name) DO NOTHING"""), {"name": SOURCE_NAME})
+    source_id = connection.execute(
+        text("SELECT source_id FROM data_sources WHERE source_name = :name"), {"name": SOURCE_NAME}).scalar_one()
+    pair_id = connection.execute(
+        text("SELECT pair_id FROM currency_pairs WHERE symbol = :symbol"), {"symbol": symbol}).scalar_one()
+    stored = 0
+    for timeframe in ingest_timeframes():
+        try:
+            candles = provider.fetch_candles(symbol, timeframe, initial)
+        except BiquoteApiError as exc:
+            logger.warning("%s %s backfill: %s", symbol, timeframe, exc)
+            continue
+        records = [{"pair_id": pair_id, "source_id": source_id, "candle_time": c.timestamp,
+                    "timeframe": c.timeframe, "open": c.open, "high": c.high, "low": c.low,
+                    "close": c.close, "is_final": c.is_final} for c in candles]
+        if records:
+            result = connection.execute(
+                text("""INSERT INTO market_data
+                       (pair_id, source_id, candle_time, timeframe, open, high, low, close, is_final)
+                       VALUES (:pair_id, :source_id, :candle_time, :timeframe, :open, :high, :low, :close, :is_final)
+                       ON CONFLICT (pair_id, source_id, timeframe, candle_time) DO NOTHING"""), records)
+            stored += result.rowcount or 0
+        time.sleep(0.2)
+    return stored

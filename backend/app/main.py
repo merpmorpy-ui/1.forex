@@ -5,6 +5,7 @@ import math
 import os
 import threading
 from contextlib import asynccontextmanager
+from app.ingest import backfill_pair
 from enum import Enum
 from typing import Annotated, Literal
 
@@ -402,7 +403,7 @@ def news_overview(
             COALESCE(json_agg(json_build_object('currency', score.currency, 'sentiment', score.sentiment))
                      FILTER (WHERE score.analysis_id IS NOT NULL), '[]'::json) AS scores
         FROM economic_news AS news LEFT JOIN news_analysis AS score ON score.news_id = news.news_id
-        GROUP BY news.news_id ORDER BY news.published_at DESC LIMIT 60""")).mappings().all()
+        GROUP BY news.news_id ORDER BY news.published_at DESC LIMIT 200""")).mappings().all()
     events = connection.execute(text("""SELECT event_id, currency, event_type, scheduled_at, importance, source
         FROM economic_events WHERE scheduled_at >= now() - interval '1 day' ORDER BY scheduled_at LIMIT 40""")).mappings().all()
     blocked = connection.execute(text("""SELECT pair.symbol, event.timeframe, event.candle_time,
@@ -1122,14 +1123,18 @@ def set_catalog_pair(
         if needed and not connection.execute(text("SELECT 1 FROM currency_pairs WHERE symbol = :symbol AND enabled = TRUE"), {"symbol": needed}).first():
             raise HTTPException(status_code=409, detail=f"Watch {needed} first. It is needed to show {symbol} profit in dollars.")
         try:  # only enable a pair the data provider can actually supply
-            with BiquoteProvider() as provider:
-                provider.fetch_candles(symbol, "H1", 2)
+            provider = BiquoteProvider()
+            provider.fetch_candles(symbol, "H1", 2)
         except BiquoteApiError as exc:
             raise HTTPException(status_code=422, detail=f"{symbol} cannot be added right now: {exc}") from exc
         base, quote = split_symbol(symbol)
         connection.execute(text("""INSERT INTO currency_pairs (symbol, base_currency, quote_currency, enabled)
             VALUES (:symbol, :base, :quote, TRUE) ON CONFLICT (symbol) DO UPDATE SET enabled = TRUE"""),
             {"symbol": symbol, "base": base, "quote": quote})
+        try:
+            backfill_pair(connection, provider, symbol)  # candles are there before the dashboard refreshes
+        finally:
+            provider.close()
     else:
         dependents = [item["symbol"] for item in CATALOG if item.get("requires") == symbol]
         if dependents:

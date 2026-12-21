@@ -19,7 +19,7 @@ from sqlalchemy import Connection, text
 from app.data_sources.macro.fred_calendar import FredCalendarProvider
 from app.data_sources.news.finnhub_news import FinnhubNewsProvider
 from app.news_sentiment import score_headline
-
+from app.data_sources.news.finnhub_news import FinnhubApiError, FinnhubNewsProvider
 logger = logging.getLogger("forex_ai.news")
 EVENTS_REFRESH_HOURS = 12
 
@@ -30,17 +30,24 @@ def _source_id(connection: Connection, name: str, source_type: str) -> int:
     return int(connection.execute(text("SELECT source_id FROM data_sources WHERE source_name = :n"), {"n": name}).scalar_one())
 
 
+NEWS_CATEGORIES = ("forex", "general")  # general = central banks, politics, oil, equities: they move every pair
+
 def fetch_and_store_news(connection: Connection, provider: FinnhubNewsProvider) -> int:
     source_id = _source_id(connection, "finnhub_news", "news_api")
-    last_id = int(connection.execute(text(
-        "SELECT COALESCE(MAX(external_id::bigint), 0) FROM economic_news WHERE source_id = :s"), {"s": source_id}).scalar())
     stored = 0
-    for item in provider.fetch_market_news("forex", last_id):
-        stored += connection.execute(text(
-            """INSERT INTO economic_news (source_id, external_id, category, headline, summary, url, published_at)
-               VALUES (:s, :id, :cat, :headline, :summary, :url, :at) ON CONFLICT (source_id, external_id) DO NOTHING"""),
-            {"s": source_id, "id": item.external_id, "cat": item.category, "headline": item.headline,
-             "summary": item.summary, "url": item.url, "at": item.published_at}).rowcount
+    for category in NEWS_CATEGORIES:
+        try:
+            # min_id stays 0: Finnhub ids are shared across categories, so a "newest id" taken from one
+            # category would hide unseen articles in the other. ON CONFLICT already skips duplicates.
+            items = provider.fetch_market_news(category, 0)
+        except FinnhubApiError:
+            continue  # one category failing must not stop the other
+        for item in items:
+            stored += connection.execute(text(
+                """INSERT INTO economic_news (source_id, external_id, category, headline, summary, url, published_at)
+                   VALUES (:s, :id, :cat, :headline, :summary, :url, :at) ON CONFLICT (source_id, external_id) DO NOTHING"""),
+                {"s": source_id, "id": item.external_id, "cat": item.category, "headline": item.headline,
+                 "summary": item.summary, "url": item.url, "at": item.published_at}).rowcount
     return stored
 
 

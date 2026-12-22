@@ -163,7 +163,8 @@ function App() {
     return () => window.clearInterval(timer);
   }, []);
   const market = marketSession(now);
-  
+  const [periodDays, setPeriodDays] = useState(1);
+  const [seenAlertId, setSeenAlertId] = useState(() => Number(localStorage.getItem('forex-ai-seen-alert') ?? 0));
   useEffect(() => {
     fetch(`${apiBase}/api/health`)
       .then((res) => res.ok ? res.json() : Promise.reject())
@@ -234,7 +235,7 @@ function App() {
 
   useEffect(() => {
     if (!session?.access_token) return;
-    fetch(`${apiBase}/api/market/pairs?timeframe=${timeframe}`, {
+     fetch(`${apiBase}/api/market/pairs?timeframe=${timeframe}&days=${periodDays}`, {
       headers: { Authorization: `Bearer ${session.access_token}` },
     })
       .then(async (response) => {
@@ -249,7 +250,7 @@ function App() {
         setMarketStatus(hasCandles ? `${timeframe} · completed candles from PostgreSQL` : `No completed ${timeframe} candles in the database yet.`);
       })
       .catch((error) => setMarketStatus(error instanceof Error ? error.message : 'Market data could not be loaded.'));
-  }, [session?.access_token, timeframe, marketRefresh]);
+  }, [session?.access_token, timeframe, marketRefresh, periodDays]);
 
   useEffect(() => {
     if (!session?.access_token) return;
@@ -372,6 +373,13 @@ function App() {
   
 
   const visibleActivity = activityEntries.filter((entry) => showNonMatching || entry.output.matched || entry.execution_status === 'failed');
+  const alerts = activityEntries.filter((entry) => entry.output.matched || entry.execution_status === 'failed');
+  const unread = alerts.some((entry) => entry.log_id > seenAlertId);
+  function markAlertsSeen() {
+    const newest = Math.max(seenAlertId, ...alerts.map((entry) => entry.log_id));
+    localStorage.setItem('forex-ai-seen-alert', String(newest));
+    setSeenAlertId(newest);
+  }
 
   if (!session) return <AuthScreen onLogin={signIn} />;
 
@@ -387,7 +395,7 @@ function App() {
       </aside>
 
       <main className="main-content">
-        <header className="topbar"><div className="breadcrumbs">Workspace <span>/</span> <strong>{active}</strong></div><div className={`market-open ${market.open ? '' : 'closed'}`}><span className="live-dot" /> {market.label}<button className="icon-button" aria-label="Notifications"><Bell size={17} /><i /></button><div className="top-divider"/><div className="date-label"><Clock3 size={15}/> {new Date().toLocaleDateString([], { weekday: 'long', day: 'numeric', month: 'short' })}</div></div></header>
+        <header className="topbar"><div className="breadcrumbs">Workspace <span>/</span> <strong>{active}</strong></div><div className={`market-open ${market.open ? '' : 'closed'}`}><span className="live-dot" /> {market.label}<button className="icon-button" aria-label={unread ? 'Notifications, new' : 'Notifications'} popoverTarget="alerts" onClick={markAlertsSeen}><Bell size={17} />{unread && <i />}</button><div id="alerts" popover="auto" className="alerts-panel"><strong>Notifications</strong>{alerts.length ? alerts.slice(0, 10).map((entry) => <article key={entry.log_id}><b>{entry.instruction_name}</b><span>{entry.output.symbol} · {entry.output.timeframe} · {entry.output.message}</span><small>{formatLocalTime(entry.executed_at)}</small></article>) : <p>No rule matches or failures in the latest results.</p>}</div><div className="top-divider"/><div className="date-label"><Clock3 size={15}/> {new Date().toLocaleDateString([], { weekday: 'long', day: 'numeric', month: 'short' })}</div></div></header>
         <div className="page-content">
           {active === 'Trading simulator' ? <SimulatorPage session={session} refreshKey={marketRefresh} />
            : active === 'AI analysis' ? <AiAnalysisPage session={session} refreshKey={marketRefresh} />
@@ -439,7 +447,7 @@ function App() {
               <form className="instruction-form" onSubmit={saveInstruction}><label>Name<input required minLength={3} maxLength={120} value={instructionForm.name} onChange={(event) => setInstructionForm({ ...instructionForm, name: event.target.value })}/></label><label>Description<input maxLength={1000} value={instructionForm.description} onChange={(event) => setInstructionForm({ ...instructionForm, description: event.target.value })}/></label><label>Indicator<select value={instructionForm.indicator} onChange={(event) => setInstructionForm({ ...instructionForm, indicator: event.target.value as 'rsi14' | 'macd' })}><option value="rsi14">RSI · 14</option><option value="macd">MACD · 12/26/9</option></select></label><label>Condition<select value={instructionForm.operator} onChange={(event) => setInstructionForm({ ...instructionForm, operator: event.target.value as 'below' | 'above' })}><option value="below">Below</option><option value="above">Above</option></select></label><label>Threshold<input type="number" step="any" required min={instructionForm.indicator === 'rsi14' ? 0 : -1000} max={instructionForm.indicator === 'rsi14' ? 100 : 1000} value={instructionForm.threshold} onChange={(event) => setInstructionForm({ ...instructionForm, threshold: event.target.value })}/></label><label>Priority<input type="number" min="0" max="10000" value={instructionForm.priority} onChange={(event) => setInstructionForm({ ...instructionForm, priority: event.target.value })}/></label><button className="login-submit" type="submit">Save instruction <span>→</span></button></form>
             </section>}
           </section> : <>
-          <section className="welcome-row"><div><div className="eyebrow"><span className="eyebrow-line"/> YOUR MARKET AT A GLANCE</div><h1>{greetingFor(now)}<span className="title-dot">.</span></h1><p className="subtitle">A clear view of the market, with your analysis in one place.</p></div><button className="period-button">Today <ChevronDown size={15}/></button></section>
+          <section className="welcome-row"><div><div className="eyebrow"><span className="eyebrow-line"/> YOUR MARKET AT A GLANCE</div><h1>{greetingFor(now)}<span className="title-dot">.</span></h1><p className="subtitle">A clear view of the market, with your analysis in one place.</p></div><select className="period-button" value={periodDays} onChange={(event) => setPeriodDays(Number(event.target.value))} aria-label="Change period"><option value={1}>Today</option><option value={7}>7 days</option><option value={30}>30 days</option></select></section>
 
           <section className="status-banner"><div className="banner-icon"><ShieldCheck size={18}/></div><div className="banner-copy"><strong>Your research workspace is ready</strong><span>Connect a data source when you’re ready to start collecting market data.</span></div><span className={`api-pill ${apiStatus === 'API connected' ? 'connected' : ''}`}><span className="live-dot"/>{apiStatus}</span><button className="banner-action" onClick={() => setActive('Settings')}>Configure sources <span>↗</span></button></section>
                     {!market.open && <section className="status-banner market-closed-banner"><div className="banner-icon"><Clock3 size={18}/></div><div className="banner-copy"><strong>Market closed</strong><span>{market.note}</span></div></section>}

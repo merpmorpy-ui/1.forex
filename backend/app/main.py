@@ -780,10 +780,21 @@ def market_pairs(
     connection: Annotated[Connection, Depends(get_db)],
     _: Annotated[dict[str, object], Depends(get_current_user)],
     timeframe: Literal["M1", "M5", "M15", "M30", "H1", "H4", "D1", "W1", "MN1"] = "H1",
+    days: int | None = Query(default=None, ge=1, le=30),
 ) -> dict[str, object]:
+    # Compare with the previous candle, or with the last close before the chosen period.
+    previous_sql = "SELECT pair_id, close FROM ranked_candles WHERE candle_rank = 2"
+    if days:
+        previous_sql = """
+            SELECT DISTINCT ON (c.pair_id) c.pair_id, c.close
+            FROM ranked_candles c JOIN latest l ON l.pair_id = c.pair_id
+            WHERE c.candle_time < date_trunc('day', l.candle_time, 'UTC')
+                                  - make_interval(days => :days - 1)
+            ORDER BY c.pair_id, c.candle_time DESC
+        """
     rows = connection.execute(
         text(
-            """
+            f"""
             WITH ranked_candles AS (
                 SELECT pair_id, candle_time, close,
                        ROW_NUMBER() OVER (
@@ -796,7 +807,7 @@ def market_pairs(
                 SELECT pair_id, candle_time, close
                 FROM ranked_candles WHERE candle_rank = 1
             ),
-            previous AS (
+            {previous_sql} (
                 SELECT pair_id, close
                 FROM ranked_candles WHERE candle_rank = 2
             ),
@@ -825,7 +836,7 @@ def market_pairs(
             ORDER BY pair.symbol
             """
         ),
-        {"timeframe": timeframe},
+        {"timeframe": timeframe, "days": days},
     ).mappings()
     return {"timeframe": timeframe, "pairs": [dict(row) for row in rows]}
 

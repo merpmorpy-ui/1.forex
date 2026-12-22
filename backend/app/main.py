@@ -807,9 +807,8 @@ def market_pairs(
                 SELECT pair_id, candle_time, close
                 FROM ranked_candles WHERE candle_rank = 1
             ),
-            {previous_sql} (
-                SELECT pair_id, close
-                FROM ranked_candles WHERE candle_rank = 2
+            previous AS (
+                {previous_sql}
             ),
             recent_series AS (
                 SELECT pair_id, json_agg(close::double precision ORDER BY candle_time) AS closes

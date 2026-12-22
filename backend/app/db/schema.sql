@@ -9,6 +9,7 @@ CREATE TABLE IF NOT EXISTS users (
         CHECK (role IN ('admin', 'researcher', 'viewer')),
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+CREATE UNIQUE INDEX IF NOT EXISTS users_username_lower_key ON users (lower(username));
 
 ALTER TABLE users
     ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT TRUE;

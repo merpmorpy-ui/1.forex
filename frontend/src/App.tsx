@@ -387,7 +387,7 @@ function App() {
       </aside>
 
       <main className="main-content">
-        <header className="topbar"><div className="breadcrumbs">Workspace <span>/</span> <strong>{active}</strong></div><div className="topbar-right"><h1>{greetingFor(now)}<span className="title-dot">.</span></h1><button className="icon-button" aria-label="Notifications"><Bell size={17} /><i /></button><div className="top-divider"/><div className="date-label"><Clock3 size={15}/> {new Date().toLocaleDateString([], { weekday: 'long', day: 'numeric', month: 'short' })}</div></div></header>
+        <header className="topbar"><div className="breadcrumbs">Workspace <span>/</span> <strong>{active}</strong></div><div className={`market-open ${market.open ? '' : 'closed'}`}><span className="live-dot" /> {market.label}<button className="icon-button" aria-label="Notifications"><Bell size={17} /><i /></button><div className="top-divider"/><div className="date-label"><Clock3 size={15}/> {new Date().toLocaleDateString([], { weekday: 'long', day: 'numeric', month: 'short' })}</div></div></header>
         <div className="page-content">
           {active === 'Trading simulator' ? <SimulatorPage session={session} refreshKey={marketRefresh} />
            : active === 'AI analysis' ? <AiAnalysisPage session={session} refreshKey={marketRefresh} />

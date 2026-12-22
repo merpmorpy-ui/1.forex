@@ -119,6 +119,9 @@ def install(app: FastAPI) -> None:
     async def harden(request: Request, call_next):  # type: ignore[no-untyped-def]
         path = request.url.path
         declared = request.headers.get("content-length", "")
+
+        if "chunked" in request.headers.get("transfer-encoding", "").lower():
+            return JSONResponse({"detail": "Send the request with a Content-Length."}, status_code=411)
         if declared.isdigit() and int(declared) > MAX_BODY_BYTES:
             return JSONResponse({"detail": "The request is too large."}, status_code=413)
         if path.startswith("/api/") and path != "/api/health":

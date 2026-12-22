@@ -27,6 +27,7 @@ from app.security import (
     require_admin,
     verify_password,
 )
+from .web_security import normalize_username, password_problems
 from app.currency import is_cross, quote_usd_rate, usd_factor
 from app.auth_routes import admin_router, router as auth_router
 from app.web_security import api_docs_settings, install as install_web_security
@@ -214,6 +215,10 @@ def create_user(
     _: Annotated[dict[str, object], Depends(require_admin)],
     connection: Annotated[Connection, Depends(get_db)],
 ) -> dict[str, object]:
+    username = normalize_username(body.username)
+    problems = password_problems(body.password, username)
+    if problems:
+        raise HTTPException(status_code=422, detail=" ".join(problems))
     try:
         result = connection.execute(
             text(
@@ -222,7 +227,7 @@ def create_user(
                    RETURNING user_id, username, role, is_active, created_at"""
             ),
             {
-                "username": body.username,
+                "username": username,
                 "password_hash": hash_password(body.password),
                 "role": body.role.value,
             },
@@ -721,6 +726,14 @@ def run_backtest(
     max_drawdown = 0.0
     for index, row in enumerate(candles):
         value = rsi[index]
+        if position == "long":
+            marked_equity = equity + (closes[index] - entry) * body.quantity * usd(closes[index])
+        elif position == "short":
+            marked_equity = equity + (entry - closes[index]) * body.quantity * usd(closes[index])
+        else:
+            marked_equity = equity
+        peak = max(peak, marked_equity)
+        max_drawdown = max(max_drawdown, peak - marked_equity)
         if value is not None and position is None and value <= body.oversold:
             if index + 1 >= len(candles):
                 continue
@@ -743,20 +756,14 @@ def run_backtest(
             equity += pnl
             trades.append({"side": "short", "entry_time": candles[entry_index]["candle_time"].isoformat(), "exit_time": candles[exit_index]["candle_time"].isoformat(), "entry_price": round(entry, 8), "exit_price": round(exit_price, 8), "pnl": round(pnl, 2)})
             position = None
-        if position == "long":
-            marked_equity = equity + (closes[index] - entry) * body.quantity * usd(closes[index])
-        elif position == "short":
-            marked_equity = equity + (entry - closes[index]) * body.quantity * usd(closes[index])
-        else:
-            marked_equity = equity
-        peak = max(peak, marked_equity)
-        max_drawdown = max(max_drawdown, peak - marked_equity)
+
 
     if position:
         exit_price = closes[-1] - cost / 2 if position == "long" else closes[-1] + cost / 2
         pnl = ((exit_price - entry) if position == "long" else (entry - exit_price)) * body.quantity * usd(exit_price)
         equity += pnl
         trades.append({"side": position, "entry_time": candles[entry_index]["candle_time"].isoformat(), "exit_time": candles[-1]["candle_time"].isoformat(), "entry_price": round(entry, 8), "exit_price": round(exit_price, 8), "pnl": round(pnl, 2), "forced_close": True})
+    max_drawdown = max(max_drawdown, peak - equity)
     wins = sum(1 for trade in trades if float(trade["pnl"]) > 0)
     parameters = {"oversold": body.oversold, "overbought": body.overbought, "quantity": body.quantity, "spread_pips": body.spread_pips, "slippage_pips": body.slippage_pips, "candles": len(candles)}
     results = {"trade_count": len(trades), "win_rate": round(wins / len(trades) * 100, 2) if trades else 0, "net_pnl": round(equity, 2), "max_drawdown": round(max_drawdown, 2), "trades": trades}

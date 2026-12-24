@@ -8,6 +8,7 @@ import AiAnalysisPage from './AiAnalysisPage';
 import EconomicNewsPage from './EconomicNewsPage';
 import SettingsPage from './SettingsPage';
 import HelpPage from './HelpPage';
+import LandingPage from './LandingPage';
 type AuthSession = { access_token: string; token_type: string; username: string; role: 'admin' | 'researcher' | 'viewer' };
 const apiBase = ((import.meta.env.VITE_API_BASE as string | undefined) ?? 'http://127.0.0.1:8000').replace(/\/+$/, '');
 const sessionKey = 'forex-ai-session';
@@ -381,7 +382,7 @@ function App() {
     setSeenAlertId(newest);
   }
 
-  if (!session) return <AuthScreen onLogin={signIn} />;
+  if (!session) return <LandingPage><AuthScreen onLogin={signIn} /></LandingPage>;
 
   return (
     <div className="app-shell">

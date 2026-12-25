@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
-import { Activity, ArrowDownRight, ArrowUpRight, Bell, BookOpen, ChartNoAxesCombined, ChevronDown, CircleHelp, Clock3, LayoutDashboard, LogOut, Newspaper, Settings2, ShieldCheck, SlidersHorizontal, Sparkles, WalletCards } from 'lucide-react';
+import { Activity, ArrowDownRight, ArrowUpRight, Bell, BookOpen, ChartNoAxesCombined, ChevronDown, CircleHelp, Clock3, LayoutDashboard, LogOut, MessageCircle, Newspaper, Settings2, ShieldCheck, SlidersHorizontal, Sparkles, WalletCards } from 'lucide-react';
 import { createChart, ColorType, CrosshairMode, CandlestickSeries, LineSeries, TickMarkType, type Time, type UTCTimestamp, type IChartApi, type ISeriesApi } from 'lightweight-charts';
 import SimulatorPage from './SimulatorPage';
 import AuthScreen from './AuthScreen';
@@ -8,6 +8,7 @@ import AiAnalysisPage from './AiAnalysisPage';
 import EconomicNewsPage from './EconomicNewsPage';
 import SettingsPage from './SettingsPage';
 import HelpPage from './HelpPage';
+import ChatPage from './ChatPage';
 import LandingPage from './LandingPage';
 type AuthSession = { access_token: string; token_type: string; username: string; role: 'admin' | 'researcher' | 'viewer' };
 const apiBase = ((import.meta.env.VITE_API_BASE as string | undefined) ?? 'http://127.0.0.1:8000').replace(/\/+$/, '');
@@ -105,6 +106,7 @@ const nav = [
   { label: 'Overview', icon: LayoutDashboard }, { label: 'Market analysis', icon: ChartNoAxesCombined },
   { label: 'AI analysis', icon: Sparkles }, { label: 'AI instructions', icon: SlidersHorizontal },
   { label: 'Trading simulator', icon: WalletCards }, { label: 'Economic news', icon: Newspaper },
+  { label: 'Assistant', icon: MessageCircle },
 ];
 
 const TIMEFRAMES = ['M1', 'M5', 'M15', 'M30', 'H1', 'H4', 'D1'];
@@ -403,6 +405,7 @@ function App() {
            : active === 'Economic news' ? <EconomicNewsPage session={session} refreshKey={marketRefresh} />
            : active === 'Settings' ? <SettingsPage session={session} refreshKey={marketRefresh} onImportCsv={() => setActive('Overview')} />
            : active === 'Help' ? <HelpPage />
+           : active === 'Assistant' ? <ChatPage session={session} />
            : active === 'Market analysis' ? <section className="instruction-page">
            
             <section className="welcome-row"><div><div className="eyebrow"><span className="eyebrow-line"/> TECHNICAL RESEARCH</div><h1>Market analysis<span className="title-dot">.</span></h1><p className="subtitle">One pair in depth: chart, indicators, candle patterns and the trend on every timeframe.</p></div></section>

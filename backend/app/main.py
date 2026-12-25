@@ -30,6 +30,7 @@ from app.security import (
 from .web_security import normalize_username, password_problems
 from app.currency import is_cross, quote_usd_rate, usd_factor
 from app.auth_routes import admin_router, router as auth_router
+from app.chat import router as chat_router
 from app.web_security import api_docs_settings, install as install_web_security
 from app.paper_ai import STRATEGY_VERSION, _config as paper_ai_config
 from app.news_context import news_features
@@ -71,7 +72,7 @@ app.add_middleware(
 install_web_security(app)
 app.include_router(auth_router)
 app.include_router(admin_router)
-
+app.include_router(chat_router)
 
 class LoginRequest(BaseModel):
     username: str = Field(min_length=1, max_length=80)

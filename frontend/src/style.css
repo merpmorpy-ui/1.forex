@@ -24,3 +24,17 @@
 .landing ul{list-style:none;margin:0;padding:0;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr));gap:24px}
 .landing li{border-top:1px solid var(--border-default);padding-top:16px}.landing h2{font:600 16px Manrope,sans-serif;color:var(--text-strong);margin:0 0 8px}
 .landing footer{margin-top:auto;font-size:12px;color:var(--text-dim)}
+/* Assistant: fills the screen below the top bar, only the messages scroll */
+.chat{position:fixed;top:53px;right:0;bottom:0;left:244px;display:flex;flex-direction:column;background:var(--bg-page)}
+.chat>*{width:100%;max-width:760px;margin:0 auto;padding:0 16px}
+.chat-head{display:flex;flex-direction:column;gap:3px;padding-top:12px;padding-bottom:10px;font-size:13px;color:#dfe6ef}.chat-head span{font-size:10px;color:#7d8b9f}
+.chat-log{flex:1;min-height:0;overflow-y:auto;overscroll-behavior:contain;display:flex;flex-direction:column;gap:8px}
+.chat-log>:first-child{margin-top:auto}
+.chat-bubble{flex:0 0 auto;align-self:flex-start;max-width:85%;padding:9px 13px;border-radius:16px 16px 16px 4px;background:#151e2c;color:#d5dfeb;font-size:13px;line-height:1.55;white-space:pre-line;overflow-wrap:anywhere}
+.chat-bubble.mine{align-self:flex-end;border-radius:16px 16px 4px 16px;background:#1b5948;color:#e4fff5}
+.chat-chips{flex:0 0 auto;display:flex;gap:8px;overflow-x:auto;padding-top:10px;padding-bottom:8px}.chat-chips button{flex:0 0 auto;border-radius:14px;white-space:nowrap}
+.chat-input{flex:0 0 auto;display:flex;gap:8px;padding-bottom:12px}
+.chat-input input{flex:1;min-width:0;height:40px;border:1px solid #2a3543;background:#111925;border-radius:20px;color:#c6d2df;padding:0 15px;font-size:16px}
+.chat-input button{height:40px;border-radius:20px;padding:0 16px}
+@media(max-width:1050px){.chat{left:205px}}
+@media(max-width:680px){.chat{left:0;top:48px;bottom:calc(58px + env(safe-area-inset-bottom,0px))}}
